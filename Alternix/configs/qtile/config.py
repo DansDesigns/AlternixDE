@@ -37,7 +37,7 @@ import threading
 import time
 # from pathlib import Path
 # import configparser
-from float_snap import FloatSnap
+#from float_snap import FloatSnap
 from scroller import Scroller
 import scrollerbar
 import re
