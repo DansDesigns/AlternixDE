@@ -238,7 +238,7 @@ private:
         if (item == "🐁 Mouse scroll")           { setGpioMode("scroll"); close(); return; }
         //if (item == "Keyboard scroll")           { setGpioMode("keys");   close(); return; }
         if (item == "📸 Screenshot")             { doScreenshot();        return; }
-        if (item == "📛 Power Menu")             { openPowerMenu();       close(); return; }
+        if (item == "📛 Power Menu")             { openPowerMenu(); return; }
     }
 
     void setGpioMode(const QString &mode) {
@@ -317,10 +317,18 @@ private:
     }
 
     void openPowerMenu() {
-        // Run the osm-power command directly, as a separate process.
-        if (!QProcess::startDetached("osm-power", QStringList())) {
-            qWarning() << "osm-rocker: failed to launch osm-power";
-        }
+        // Close the full-screen, always-on-top rocker before starting osm-power.
+        // Launching immediately can leave the new menu behind the rocker while
+        // the overlay is still being unmapped. Use qApp as the timer context so
+        // the delayed launch survives this window's WA_DeleteOnClose.
+        close();
+
+        QTimer::singleShot(150, qApp, []() {
+            // Match the working osm-widgets context-menu launch path.
+            if (!QProcess::startDetached("osm-power", QStringList())) {
+                qWarning() << "osm-rocker: failed to launch osm-power";
+            }
+        });
     }
 };
 
