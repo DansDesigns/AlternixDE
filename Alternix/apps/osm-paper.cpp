@@ -1143,7 +1143,6 @@ int main(int argc, char *argv[])
         app.setApplicationName(QStringLiteral("osm-paper"));
         QLockFile lock(QFileInfo(osmPaperConfigPath()).absolutePath()
                        + QStringLiteral("/osm-paper-daemon.lock"));
-        lock.setStaleLockTime(0);              // stale only if its owner died
         if (!lock.tryLock(0)) return 0;        // a daemon is already running
         WallpaperDaemon daemon;
         return app.exec();
