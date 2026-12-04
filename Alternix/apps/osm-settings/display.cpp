@@ -28,6 +28,8 @@
 #include <QRegularExpression>
 #include <QStringList>
 #include <functional>
+#include <csignal>
+#include <unistd.h>
 
 // -----------------------------------------------------
 // Alternix compact button style (same as Security/Storage)
@@ -572,6 +574,7 @@ private:
     QComboBox *m_lidActionCombo = nullptr;
     QLabel *m_lidStatusLabel = nullptr;
     QPushButton *m_lidDetectButton = nullptr;
+    QPushButton *m_lidRestartButton = nullptr;
 
     BoolPillToggle *m_autoRotatePill = nullptr;
     BoolPillToggle *m_invertPill     = nullptr;
@@ -713,6 +716,11 @@ private:
         title->setStyleSheet("font-size:30px; font-weight:bold;");
         top->addWidget(title);
         top->addStretch();
+        // Shown only when the helper is missing or alive-but-silent.
+        m_lidRestartButton = makeBtn("Restart");
+        m_lidRestartButton->setMinimumWidth(160);
+        m_lidRestartButton->setVisible(false);
+        top->addWidget(m_lidRestartButton);
         m_lidDetectButton = makeBtn("Detect");
         m_lidDetectButton->setMinimumWidth(160);
         top->addWidget(m_lidDetectButton);
@@ -744,6 +752,17 @@ private:
             writeCfg("display_lid_action", m_lidActionCombo->itemData(idx).toString());
             ensureDisplayPowerService();
             QTimer::singleShot(1900, this, [this] { refreshDisplayPowerStatus(); });
+        });
+        connect(m_lidRestartButton, &QPushButton::clicked, this, [this] {
+            m_lidRestartButton->setEnabled(false);
+            m_lidStatusLabel->setText("Restarting the display power service…");
+            QCoreApplication::processEvents();
+            restartDisplayPowerService();
+            QTimer::singleShot(700, this, [this] { refreshDisplayPowerStatus(); });
+            QTimer::singleShot(2000, this, [this] {
+                refreshDisplayPowerStatus();
+                if (m_lidRestartButton) m_lidRestartButton->setEnabled(true);
+            });
         });
         connect(m_lidDetectButton, &QPushButton::clicked, this, [this] {
             ensureDisplayPowerService();
@@ -917,29 +936,127 @@ private:
         return map;
     }
 
-    static bool displayPowerServiceRunning()
+    // ---- Display power service tracking -------------------------------
+    // Two independent sources say whether the helper is alive: the pid it
+    // publishes in display-power.status, and the owner recorded in its
+    // QLockFile. They can disagree (an older helper build that does not
+    // publish a pid, a helper whose status file was lost, or one that is
+    // wedged), so both are consulted.
+    static bool isDisplayPowerPid(qlonglong pid)
     {
-        const QMap<QString, QString> status = readDisplayPowerStatus();
-        bool ok = false;
-        const qlonglong pid = status.value("pid").toLongLong(&ok);
-        if (!ok || pid < 2) return false;
+        if (pid < 2) return false;
         const QByteArray cmd = readSmallFile(QString("/proc/%1/cmdline").arg(pid));
         return cmd.contains("osm-display-power");
+    }
+
+    static QString displayPowerLockPath()
+    {
+        return QDir::homePath() + "/.config/Alternix/runtime/alternix-display-power.lock";
+    }
+
+    // Pid recorded in the helper's lock file (QLockFile: pid, app, host on
+    // separate lines), or 0 when absent or unreadable.
+    static qlonglong displayPowerLockPid()
+    {
+        QFile lf(displayPowerLockPath());
+        if (!lf.open(QIODevice::ReadOnly | QIODevice::Text)) return 0;
+        bool ok = false;
+        const qlonglong pid = QString::fromUtf8(lf.readLine()).trimmed().toLongLong(&ok);
+        return ok ? pid : 0;
+    }
+
+    // Helper is alive and its status file points at it.
+    static bool displayPowerReportingStatus()
+    {
+        bool ok = false;
+        const qlonglong pid = readDisplayPowerStatus().value("pid").toLongLong(&ok);
+        return ok && isDisplayPowerPid(pid);
+    }
+
+    // Any live helper, whether or not it is reporting status.
+    static bool displayPowerServiceRunning()
+    {
+        return displayPowerReportingStatus() || isDisplayPowerPid(displayPowerLockPid());
+    }
+
+    // Every process of ours whose argv[0] is osm-display-power (the 15 char
+    // comm limit makes pkill -x unreliable for this name).
+    static QList<qlonglong> findDisplayPowerPids()
+    {
+        QList<qlonglong> pids;
+        const qlonglong self = QCoreApplication::applicationPid();
+        const QStringList entries = QDir("/proc").entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QString &name : entries) {
+            bool ok = false;
+            const qlonglong pid = name.toLongLong(&ok);
+            if (!ok || pid < 2 || pid == self) continue;
+            const QByteArray cmd = readSmallFile(QString("/proc/%1/cmdline").arg(pid));
+            const QByteArray argv0 = cmd.left(cmd.indexOf('\0') < 0 ? cmd.size() : cmd.indexOf('\0'));
+            if (argv0 == "osm-display-power" || argv0.endsWith("/osm-display-power")) {
+                // Only our own processes; kill() on another user's would fail anyway.
+                if (QFileInfo(QString("/proc/%1").arg(pid)).ownerId() == getuid())
+                    pids << pid;
+            }
+        }
+        return pids;
+    }
+
+    // Stop every running helper (including stale or old-version ones holding
+    // the lock), clear a dead lock, then launch a fresh instance.
+    bool restartDisplayPowerService()
+    {
+        const QString exe = displayPowerHelper();
+        if (exe.isEmpty()) return false;
+
+        QList<qlonglong> pids = findDisplayPowerPids();
+        const qlonglong lockPid = displayPowerLockPid();
+        if (isDisplayPowerPid(lockPid) && !pids.contains(lockPid)) pids << lockPid;
+
+        for (qlonglong pid : pids) ::kill(static_cast<pid_t>(pid), SIGTERM);
+
+        // Give them up to ~1.5 s to exit cleanly, then force.
+        QElapsedTimer waited;
+        waited.start();
+        while (waited.elapsed() < 1500) {
+            bool anyAlive = false;
+            for (qlonglong pid : pids) anyAlive = anyAlive || isDisplayPowerPid(pid);
+            if (!anyAlive) break;
+            usleep(50 * 1000);
+        }
+        for (qlonglong pid : pids)
+            if (isDisplayPowerPid(pid)) ::kill(static_cast<pid_t>(pid), SIGKILL);
+        usleep(100 * 1000);
+
+        // Nothing alive any more, so the lock and status are stale.
+        if (!isDisplayPowerPid(displayPowerLockPid())) QFile::remove(displayPowerLockPath());
+        QFile::remove(QDir::homePath() + "/.config/Alternix/display-power.status");
+
+        qint64 newPid = 0;
+        return QProcess::startDetached(exe, QStringList(), QDir::homePath(), &newPid);
     }
 
     void refreshDisplayPowerStatus()
     {
         if (!m_lidStatusLabel || !m_timeoutStatusLabel) return;
-        if (!displayPowerServiceRunning()) {
+        if (!displayPowerServiceRunning() || !displayPowerReportingStatus()) {
             if (displayPowerHelper().isEmpty()) return;
-            QString message = "Display power service is not running; automatic lid action unavailable.";
+            const qlonglong ownerPid = displayPowerLockPid();
+            const bool aliveSilent = isDisplayPowerPid(ownerPid);
+            QString message = aliveSilent
+                ? QString("Display power service is running (pid %1) but is not reporting its status. "
+                          "It may be an old version or stuck; press Restart.").arg(ownerPid)
+                : "Display power service is not running; automatic lid action unavailable.";
             const QString logTail = displayPowerLogTail();
             if (!logTail.isEmpty()) message += "\n" + logTail;
             else message += "\nDiagnostic log: ~/.config/Alternix/osm-display-power.log";
             m_lidStatusLabel->setText(message);
-            m_timeoutStatusLabel->setText("Background timeout service is not running. Changes only affect this session.");
+            m_timeoutStatusLabel->setText(aliveSilent
+                ? "Background timeout service is not reporting. Press Restart to recover it."
+                : "Background timeout service is not running. Changes only affect this session.");
+            if (m_lidRestartButton) m_lidRestartButton->setVisible(true);
             return;
         }
+        if (m_lidRestartButton) m_lidRestartButton->setVisible(false);
         const auto st = readDisplayPowerStatus();
         if (st.value("service_state") == "starting") {
             m_lidStatusLabel->setText("Display power service is starting and checking hardware…");
