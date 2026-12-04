@@ -494,7 +494,7 @@ keys = [
     # at https://docs.qtile.org/en/latest/manual/config/lazy.html
     # Switch between windows
 #    Key([mod], "g", lazy.function(show_graphs)),
-#    Key([mod], "p", lazy.spawn("osm-power")),
+    Key([mod], "p", lazy.spawn("osm-power")),
     Key([mod], "a", lazy.spawn("osm-launcher")),
 #    Key([mod], "l", lazy.spawn("osm-lockd")),
     Key([mod], "n", lazy.spawn("osm-rocker")),
