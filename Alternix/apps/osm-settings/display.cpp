@@ -5,6 +5,7 @@
 #include <QPushButton>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QSpinBox>
 #include <QStandardPaths>
 #include <QScrollArea>
 #include <QScroller>
@@ -209,8 +210,38 @@ public:
 
     void advance()
     {
+        m_custom = 0;   // stepping through presets leaves custom mode
         m_state = (m_state + 1) % 6;
         updateStyle();
+    }
+
+    // Custom timeout in seconds; 0 means a preset is active.
+    void setCustomSeconds(int secs)
+    {
+        m_custom = secs > 0 ? secs : 0;
+        updateStyle();
+    }
+
+    int customSeconds() const { return m_custom; }
+
+    // Preset state whose duration is closest to secs. Used so a helper that
+    // does not know about custom times still enforces something close.
+    static int nearestStateForSeconds(int secs)
+    {
+        int best = 0;
+        for (int st = 0; st <= 4; ++st)
+            if (qAbs(secondsForState(st) - secs) < qAbs(secondsForState(best) - secs)) best = st;
+        return best;
+    }
+
+    static QString formatSeconds(int secs)
+    {
+        const int h = secs / 3600, m = (secs % 3600) / 60, sec = secs % 60;
+        QString out;
+        if (h) out += QString::number(h) + "h ";
+        if (m) out += QString::number(m) + "m ";
+        if (sec || out.isEmpty()) out += QString::number(sec) + "s";
+        return out.trimmed();
     }
 
     void setState(int s)
@@ -250,6 +281,7 @@ public:
 
 private:
     int m_state;
+    int m_custom = 0;
 
     void updateStyle()
     {
@@ -263,6 +295,7 @@ private:
         case 5: color = "#CCCCCC"; break; // Never
         default: color = "#555555"; break;
         }
+        if (m_custom > 0) color = "#3b78b4";   // custom time
 
         setStyleSheet(
             QString(
@@ -275,7 +308,7 @@ private:
                 "}"
             ).arg(color)
         );
-        setText(labelForState(m_state));
+        setText(m_custom > 0 ? formatSeconds(m_custom) : labelForState(m_state));
     }
 };
 
@@ -681,23 +714,84 @@ private:
         lay->addWidget(lbl);
         lay->addStretch();
 
-        int st = readCfg("display_sleep_timeout", "0").toInt();
-        if (st < 0 || st > 5) st = 0;
+        // Default is 1 minute (state 4). Seed it so the background service,
+        // which reads the same config, agrees before the user touches anything.
+        if (!cfg.contains("display_sleep_timeout")) writeCfg("display_sleep_timeout", "4");
+        int st = readCfg("display_sleep_timeout", "4").toInt();
+        if (st < 0 || st > 5) st = 4;
+        int custom = readCfg("display_sleep_timeout_custom", "0").toInt();
+        if (custom < 5 || custom > 86400) custom = 0;
         m_timeoutPill = new TimeoutPill(st, card);
+        m_timeoutPill->setCustomSeconds(custom);
         lay->addWidget(m_timeoutPill);
+        QPushButton *customBtn = makeBtn("Custom");
+        customBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        customBtn->setFixedWidth(150);
+        lay->addWidget(customBtn);
         v->addLayout(lay);
+
+        // Custom time entry (hidden until Custom is pressed or a custom time is active).
+        QWidget *customRow = new QWidget(card);
+        customRow->setStyleSheet("QWidget { background:transparent; }"
+                                 "QLabel { font-size:22px; }"
+                                 "QSpinBox { font-size:24px; min-height:50px; min-width:110px;"
+                                 " background:#333333; color:white; border-radius:12px; padding:0 10px; }"
+                                 "QSpinBox::up-button, QSpinBox::down-button { width:44px; }");
+        QHBoxLayout *customLay = new QHBoxLayout(customRow);
+        customLay->setContentsMargins(0, 0, 0, 0);
+        customLay->setSpacing(12);
+        QSpinBox *minSpin = new QSpinBox(customRow);
+        minSpin->setRange(0, 1440);
+        QSpinBox *secSpin = new QSpinBox(customRow);
+        secSpin->setRange(0, 59);
+        const int shown = custom > 0 ? custom
+                        : (TimeoutPill::secondsForState(st) > 0 ? TimeoutPill::secondsForState(st) : 60);
+        minSpin->setValue(shown / 60);
+        secSpin->setValue(shown % 60);
+        QPushButton *setBtn = makeBtn("Set");
+        setBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        setBtn->setFixedWidth(120);
+        customLay->addStretch();
+        customLay->addWidget(minSpin);
+        customLay->addWidget(new QLabel("min", customRow));
+        customLay->addWidget(secSpin);
+        customLay->addWidget(new QLabel("sec", customRow));
+        customLay->addWidget(setBtn);
+        customRow->setVisible(custom > 0);
+        v->addWidget(customRow);
 
         m_timeoutStatusLabel = new QLabel("Changes the actual X11 idle blanking and DPMS timers.", card);
         m_timeoutStatusLabel->setStyleSheet("font-size:18px; color:#dedede;");
         m_timeoutStatusLabel->setWordWrap(true);
         v->addWidget(m_timeoutStatusLabel);
-        applyTimeoutState(st);
+        if (custom > 0) applyTimeoutSeconds(custom);
+        else applyTimeoutState(st);
 
         connect(m_timeoutPill, &QPushButton::clicked, this, [this]() {
             m_timeoutPill->advance();
             const int state = m_timeoutPill->state();
             writeCfg("display_sleep_timeout", QString::number(state));
+            writeCfg("display_sleep_timeout_custom", "0");
             applyTimeoutState(state);
+            ensureDisplayPowerService();
+        });
+        connect(customBtn, &QPushButton::clicked, this, [customRow]() {
+            customRow->setVisible(!customRow->isVisible());
+        });
+        connect(setBtn, &QPushButton::clicked, this, [this, minSpin, secSpin]() {
+            int secs = minSpin->value() * 60 + secSpin->value();
+            if (secs < 5) {            // anything shorter is unusable
+                secs = 5;
+                minSpin->setValue(0);
+                secSpin->setValue(5);
+            }
+            // The preset state is stored too, as the nearest match, so a
+            // service that does not know custom times still behaves sensibly.
+            writeCfg("display_sleep_timeout",
+                     QString::number(TimeoutPill::nearestStateForSeconds(secs)));
+            writeCfg("display_sleep_timeout_custom", QString::number(secs));
+            m_timeoutPill->setCustomSeconds(secs);
+            applyTimeoutSeconds(secs);
             ensureDisplayPowerService();
         });
         return card;
@@ -1930,7 +2024,11 @@ exec '%1' "$@"
     // ------------- backends ---------------------------
     void applyTimeoutState(int st)
     {
-        const int secs = TimeoutPill::secondsForState(st);
+        applyTimeoutSeconds(TimeoutPill::secondsForState(st));
+    }
+
+    void applyTimeoutSeconds(int secs)
+    {
         const QString xset = QStandardPaths::findExecutable("xset");
         if (xset.isEmpty()) {
             if (m_timeoutStatusLabel)
