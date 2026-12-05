@@ -65,6 +65,7 @@ QMap<QString, QString> readConfig()
 
 int timeoutSeconds(int state)
 {
+    if (state >= 1000) return state - 1000; // custom timeout, encoded as 1000 + seconds
     switch (state) {
     case 0: return 5;
     case 1: return 10;
@@ -304,8 +305,10 @@ private:
         ++m_cycles;
         ensureAcpiListener();
         const QMap<QString, QString> cfg = readConfig();
-        int state = cfg.value("display_sleep_timeout", "0").toInt();
-        if (state < 0 || state > 5) state = 0;
+        int state = cfg.value("display_sleep_timeout", "4").toInt();
+        if (state < 0 || state > 5) state = 4;
+        const int custom = cfg.value("display_sleep_timeout_custom", "0").toInt();
+        if (custom >= 5 && custom <= 86400) state = 1000 + custom;
         QString action = cfg.value("display_lid_action", "sleep").toLower();
         if (action != "screen_off" && action != "ignore") action = "sleep";
         const bool settingsChanged = (m_timeoutState != state || m_action != action);
