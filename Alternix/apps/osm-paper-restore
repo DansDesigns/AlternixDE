@@ -12,12 +12,33 @@ import subprocess
 import sys
 
 config_path = os.path.expanduser("~/.config/Alternix/osm-paper.conf")
+
+
+def start_auto_daemon():
+    # Shuffle / Sequential are driven by `osm-paper --daemon`, which was only
+    # ever started by the GUI. Start it here so it runs from boot. It takes a
+    # lock and exits at once if a daemon is already running, so this is safe
+    # to call on every screens_reconfigured.
+    try:
+        subprocess.Popen(
+            ["osm-paper", "--daemon"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        print("osm-paper-restore: unable to start osm-paper --daemon: " + str(exc), file=sys.stderr)
+
+
 if not os.path.isfile(config_path):
     raise SystemExit(0)
 
 cfg = configparser.ConfigParser(interpolation=None)
 try:
     cfg.read(config_path, encoding="utf-8")
+    if cfg.get("auto", "mode", fallback="").strip().lower() in ("shuffle", "sequential"):
+        start_auto_daemon()
     if not cfg.has_section("last"):
         raise SystemExit(0)
     wall = os.path.expanduser(cfg.get("last", "wallpaper", fallback="").strip())
