@@ -1024,22 +1024,52 @@ sudo pip3 install bauh --break-system-packages
 
 
 # ────────────────────────────────────────────────
-# Install all .deb packages in ~/Alternix/installers/
+# Install only local .deb packages matching this system's architecture.
+# APT installs the local archives and resolves their dependencies; do not
+# feed amd64 packages to an arm64 host (or hide dpkg/APT failures with || true).
 # ────────────────────────────────────────────────
 echo " "
 echo "[System] Installing local .deb packages..."
 
 INSTALLER_DIR="$ALT_ROOT/Alternix/installers"
+HOST_ARCH="$(dpkg --print-architecture)"
+MATCHING_DEBS=()
 
 if [ -d "$INSTALLER_DIR" ]; then
-    DEB_COUNT=$(ls -1 "$INSTALLER_DIR"/*.deb 2>/dev/null | wc -l)
+    shopt -s nullglob
+    LOCAL_DEBS=( "$INSTALLER_DIR"/*.deb )
+    shopt -u nullglob
 
-    if [ "$DEB_COUNT" -gt 0 ]; then
-        echo "• Found $DEB_COUNT installer package(s). Installing..."
-        sudo dpkg -i "$INSTALLER_DIR"/*.deb || true
-        sudo apt -f install -y
-        sudo dpkg -i "$INSTALLER_DIR"/*.deb || true
-        echo "• Local installer packages installed."
+    if (( ${#LOCAL_DEBS[@]} > 0 )); then
+        echo "• Found ${#LOCAL_DEBS[@]} local package(s); selecting ${HOST_ARCH} and architecture-independent packages."
+
+        for deb in "${LOCAL_DEBS[@]}"; do
+            if ! DEB_ARCH="$(dpkg-deb -f "$deb" Architecture 2>/dev/null)"; then
+                echo "WARNING: Cannot read Debian package metadata: $(basename "$deb")" >&2
+                continue
+            fi
+
+            case "$DEB_ARCH" in
+                "$HOST_ARCH"|all)
+                    echo "  • Including $(basename "$deb") [${DEB_ARCH}]"
+                    MATCHING_DEBS+=( "$deb" )
+                    ;;
+                *)
+                    echo "  • Skipping $(basename "$deb") [${DEB_ARCH}; host is ${HOST_ARCH}]"
+                    ;;
+            esac
+        done
+
+        if (( ${#MATCHING_DEBS[@]} > 0 )); then
+            sudo apt-get install -y --no-install-recommends "${MATCHING_DEBS[@]}" ||
+                {
+                    echo "ERROR: One or more ${HOST_ARCH} local packages could not be installed." >&2
+                    exit 1
+                }
+            echo "• Installed ${#MATCHING_DEBS[@]} compatible local package(s)."
+        else
+            echo "• No compatible local packages found for ${HOST_ARCH}; skipping."
+        fi
     else
         echo "• No .deb files in installers folder, skipping."
     fi
