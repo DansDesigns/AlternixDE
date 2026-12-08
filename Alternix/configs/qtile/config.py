@@ -226,13 +226,13 @@ def autostart():
     subprocess.Popen(['picom', '-b'])
     subprocess.Popen(['osm-lockd'])
     subprocess.Popen(['osm-powerd'])
-    subprocess.Popen(['touchegg'])
     subprocess.Popen(['osm-widgets'])
     subprocess.Popen(['osm-notify'])
     subprocess.Popen(['osm-status'])
     subprocess.Popen(['osm-running'])
-    subprocess.Popen(['osm-launcher --daemon'])
-    subprocess.Popen(['osm-paper --daemon'])
+    subprocess.Popen(['osm-launcher', '--daemon'])
+    subprocess.Popen(['osm-paper', '--daemon'])
+    subprocess.Popen(['touchegg'])
 
 
 @hook.subscribe.startup_complete
