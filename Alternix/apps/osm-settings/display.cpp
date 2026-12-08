@@ -513,6 +513,10 @@ public:
         : QWidget(stack), m_stack(stack)
     {
         setStyleSheet("background:#282828; color:white; font-family:Sans;");
+        // Match the Wi-Fi page's effective minimum width (700px), while
+        // allowing the settings cards inside the scroll area to use all
+        // available width instead of imposing their own larger minimums.
+        setMinimumWidth(700);
 
         cfg = loadCfg();
 
@@ -536,15 +540,21 @@ public:
         QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
 
         QWidget *wrap = new QWidget(scroll);
+        wrap->setMinimumWidth(0);
+        wrap->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         QVBoxLayout *wrapLay = new QVBoxLayout(wrap);
         wrapLay->setSpacing(10);
         wrapLay->setContentsMargins(0, 0, 0, 0);
 
         QFrame *outer = new QFrame(wrap);
+        outer->setMinimumWidth(0);
+        outer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         outer->setStyleSheet("QFrame { background:#3a3a3a; border-radius:40px; }");
         QVBoxLayout *outerLay = new QVBoxLayout(outer);
-        outerLay->setContentsMargins(50, 30, 50, 30);
-        outerLay->setSpacing(30);
+        // Wi-Fi places its cards directly in the scroll area. Keep the
+        // Display background frame, but remove its oversized inner gutter.
+        outerLay->setContentsMargins(25, 20, 25, 20);
+        outerLay->setSpacing(20);
 
         // Nightlight (BoolPill)
         outerLay->addWidget(makeNightlightRow());
@@ -672,10 +682,12 @@ private:
     QWidget *makeNightlightRow()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
         QHBoxLayout *lay = new QHBoxLayout(card);
-        lay->setContentsMargins(30, 20, 30, 20);
+        lay->setContentsMargins(20, 16, 20, 16);
         lay->setSpacing(20);
 
         QLabel *lbl = new QLabel("Nightlight");
@@ -701,18 +713,19 @@ private:
     QWidget *makeSleepTimeoutRow()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
         QVBoxLayout *v = new QVBoxLayout(card);
-        v->setContentsMargins(30, 20, 30, 20);
+        v->setContentsMargins(20, 16, 20, 16);
         v->setSpacing(9);
-        QHBoxLayout *lay = new QHBoxLayout();
-        lay->setSpacing(20);
-
-        QLabel *lbl = new QLabel("Screen Timeout");
+        QLabel *lbl = new QLabel("Screen Timeout", card);
         lbl->setStyleSheet("font-size:30px; font-weight:bold;");
-        lay->addWidget(lbl);
-        lay->addStretch();
+        v->addWidget(lbl);
+
+        QHBoxLayout *lay = new QHBoxLayout();
+        lay->setSpacing(16);
 
         // Default is 1 minute (state 4). Seed it so the background service,
         // which reads the same config, agrees before the user touches anything.
@@ -726,12 +739,15 @@ private:
         lay->addWidget(m_timeoutPill);
         QPushButton *customBtn = makeBtn("Custom");
         customBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        customBtn->setFixedWidth(150);
+        customBtn->setFixedWidth(140);
         lay->addWidget(customBtn);
+        lay->addStretch();
         v->addLayout(lay);
 
         // Custom time entry (hidden until Custom is pressed or a custom time is active).
         QWidget *customRow = new QWidget(card);
+        customRow->setMinimumWidth(0);
+        customRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         customRow->setStyleSheet("QWidget { background:transparent; }"
                                  "QLabel { font-size:22px; }"
                                  "QSpinBox { font-size:24px; min-height:50px; min-width:110px;"
@@ -800,9 +816,11 @@ private:
     QWidget *makeLidSwitchCard()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
         QVBoxLayout *v = new QVBoxLayout(card);
-        v->setContentsMargins(30, 22, 30, 22);
+        v->setContentsMargins(20, 18, 20, 18);
         v->setSpacing(13);
 
         QHBoxLayout *top = new QHBoxLayout();
@@ -1233,10 +1251,12 @@ exec '%1' "$@"
     QWidget *makeAdaptiveRow()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
         QHBoxLayout *lay = new QHBoxLayout(card);
-        lay->setContentsMargins(30, 20, 30, 20);
+        lay->setContentsMargins(20, 16, 20, 16);
         lay->setSpacing(20);
 
         QLabel *lbl = new QLabel("Adaptive Brightness");
@@ -1262,10 +1282,12 @@ exec '%1' "$@"
     QWidget *makeBootRow()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
         QHBoxLayout *lay = new QHBoxLayout(card);
-        lay->setContentsMargins(30, 20, 30, 20);
+        lay->setContentsMargins(20, 16, 20, 16);
         lay->setSpacing(20);
 
         QLabel *lbl = new QLabel("Boot animation toggle");
@@ -1301,10 +1323,12 @@ exec '%1' "$@"
     QWidget *makeAutoRotateRow()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
         QHBoxLayout *lay = new QHBoxLayout(card);
-        lay->setContentsMargins(30, 20, 30, 20);
+        lay->setContentsMargins(20, 16, 20, 16);
         lay->setSpacing(20);
 
         QLabel *lbl = new QLabel("Auto-Rotate");
@@ -1377,10 +1401,12 @@ exec '%1' "$@"
     QWidget *makeRotationSensorCard()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
         QVBoxLayout *v = new QVBoxLayout(card);
-        v->setContentsMargins(30, 20, 30, 20);
+        v->setContentsMargins(20, 16, 20, 16);
         v->setSpacing(10);
 
         QHBoxLayout *hdrRow = new QHBoxLayout();
@@ -1390,10 +1416,10 @@ exec '%1' "$@"
         hdrRow->addStretch();
 
         m_scanBtn = makeBtn("Scan", "white");
-        m_scanBtn->setMinimumSize(160, 54);
+        m_scanBtn->setMinimumSize(140, 54);
         hdrRow->addWidget(m_scanBtn);
         m_adminSetupBtn = makeBtn("Admin Setup", "white");
-        m_adminSetupBtn->setMinimumSize(210, 54);
+        m_adminSetupBtn->setMinimumSize(160, 54);
         hdrRow->addWidget(m_adminSetupBtn);
         v->addLayout(hdrRow);
 
@@ -1492,7 +1518,7 @@ exec '%1' "$@"
     {
         QComboBox *combo = new QComboBox(parent);
         combo->setMinimumHeight(54);
-        combo->setMinimumWidth(220);
+        combo->setMinimumWidth(120);
         combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         combo->setStyleSheet(
             "QComboBox { background:#555555; color:white; border:1px solid #777777; "
@@ -1506,9 +1532,11 @@ exec '%1' "$@"
     QWidget *makeTouchPenCard()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
         QVBoxLayout *v = new QVBoxLayout(card);
-        v->setContentsMargins(30, 24, 30, 24);
+        v->setContentsMargins(20, 18, 20, 18);
         v->setSpacing(14);
 
         QHBoxLayout *header = new QHBoxLayout();
@@ -1538,11 +1566,14 @@ exec '%1' "$@"
 
         const auto addCombo = [card, v](const QString &caption, QComboBox *&combo) {
             QWidget *row = new QWidget(card);
+            row->setMinimumWidth(0);
+            row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
             row->setStyleSheet("background:transparent;");
             QHBoxLayout *h = new QHBoxLayout(row);
             h->setContentsMargins(0, 6, 0, 6);
             QLabel *label = new QLabel(caption, row);
-            label->setMinimumWidth(215);
+            label->setMinimumWidth(0);
+            label->setWordWrap(true);
             label->setStyleSheet("font-size:21px;");
             h->addWidget(label);
             combo = makePenCombo(row);
@@ -1571,6 +1602,8 @@ exec '%1' "$@"
         m_penOutputCombo->addItem("Built-in / automatic", "auto");
 
         QWidget *touchRow = new QWidget(card);
+        touchRow->setMinimumWidth(0);
+        touchRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         touchRow->setStyleSheet("background:transparent;");
         QHBoxLayout *touchLay = new QHBoxLayout(touchRow);
         touchLay->setContentsMargins(0, 4, 0, 4);
@@ -1715,9 +1748,11 @@ exec '%1' "$@"
     QWidget *makeMonitorSettingsCard()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
         QVBoxLayout *v = new QVBoxLayout(card);
-        v->setContentsMargins(30, 22, 30, 22);
+        v->setContentsMargins(20, 18, 20, 18);
         v->setSpacing(12);
 
         QHBoxLayout *header = new QHBoxLayout;
@@ -1738,6 +1773,8 @@ exec '%1' "$@"
         v->addWidget(hint);
 
         m_monitorRows = new QWidget(card);
+        m_monitorRows->setMinimumWidth(0);
+        m_monitorRows->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         m_monitorRows->setStyleSheet("background:transparent;");
         m_monitorRowsLayout = new QVBoxLayout(m_monitorRows);
         m_monitorRowsLayout->setContentsMargins(0, 0, 0, 0);
@@ -1806,6 +1843,8 @@ exec '%1' "$@"
                 ++connected;
 
                 QFrame *row = new QFrame(m_monitorRows);
+                row->setMinimumWidth(0);
+                row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
                 row->setStyleSheet("QFrame { background:#555555; border-radius:16px; }");
                 QVBoxLayout *rowLayout = new QVBoxLayout(row);
                 rowLayout->setContentsMargins(16, 12, 16, 12);
@@ -1827,16 +1866,20 @@ exec '%1' "$@"
 
                 QHBoxLayout *settings = new QHBoxLayout;
                 QComboBox *resolution = makePenCombo(row);
-                resolution->setMinimumWidth(150);
+                resolution->setMinimumWidth(120);
                 QComboBox *position = makePenCombo(row);
                 position->addItem("Right of primary", "right");
                 position->addItem("Left of primary", "left");
                 position->addItem("Above primary", "above");
                 position->addItem("Below primary", "below");
                 position->addItem("Mirror primary", "same");
-                settings->addWidget(new QLabel("Resolution", row));
+                QLabel *resolutionLabel = new QLabel("Resolution", row);
+                resolutionLabel->setWordWrap(true);
+                QLabel *positionLabel = new QLabel("Position", row);
+                positionLabel->setWordWrap(true);
+                settings->addWidget(resolutionLabel);
                 settings->addWidget(resolution, 1);
-                settings->addWidget(new QLabel("Position", row));
+                settings->addWidget(positionLabel);
                 settings->addWidget(position, 1);
                 rowLayout->addLayout(settings);
                 m_monitorRowsLayout->addWidget(row);
@@ -1957,10 +2000,12 @@ exec '%1' "$@"
     QWidget *makeScreenInfoCard()
     {
         QFrame *card = new QFrame;
+        card->setMinimumWidth(0);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
         QVBoxLayout *v = new QVBoxLayout(card);
-        v->setContentsMargins(30, 20, 30, 20);
+        v->setContentsMargins(20, 16, 20, 16);
         v->setSpacing(10);
 
         QLabel *header = new QLabel("Screen Info");
@@ -1984,6 +2029,8 @@ exec '%1' "$@"
     QWidget *makeScreenMiniCard(QScreen *s, int idx)
     {
         QFrame *mini = new QFrame;
+        mini->setMinimumWidth(0);
+        mini->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         mini->setStyleSheet("QFrame { background:#555555; border-radius:18px; }");
 
         QVBoxLayout *v = new QVBoxLayout(mini);
