@@ -16,6 +16,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <time.h>
+#include <stdint.h>
+#include <sys/file.h>
 
 static const int MAX_EVENTS = 32;
 
@@ -167,7 +170,18 @@ passwd* getTargetUserPw() {
         }
     }
 
-    // 3) try to infer from /run/user/<uid>
+    // 3) When the listener is already running as an ordinary desktop user,
+    // keep that identity. An unprivileged process cannot switch to another
+    // active UID, and doing so would also detach the menu from this X session.
+    if (getuid() >= 1000) {
+        passwd *pw = getpwuid(getuid());
+        if (pw) {
+            std::cerr << "osm-powerd: using listener user=" << pw->pw_name << "\n";
+            return pw;
+        }
+    }
+
+    // 4) try to infer from /run/user/<uid> (for privileged/manual launches)
     uid_t active = findActiveUserUid();
     if (active != 0) {
         passwd *pw = getpwuid(active);
@@ -178,7 +192,7 @@ passwd* getTargetUserPw() {
         }
     }
 
-    // 4) fallback to current USER env
+    // 5) fallback to current USER env
     const char *userEnv = std::getenv("USER");
     if (userEnv && userEnv[0] != '\0') {
         passwd *pw = getpwnam(userEnv);
@@ -188,7 +202,7 @@ passwd* getTargetUserPw() {
         }
     }
 
-    // 5) last resort: root
+    // 6) last resort: root
     passwd *rootPw = getpwnam("root");
     if (!rootPw) {
         std::cerr << "osm-powerd: WARNING: cannot find any user, including root\n";
@@ -224,15 +238,26 @@ void run_osm_power_as_user() {
         setenv("XDG_RUNTIME_DIR", xdg.c_str(), 1);
     }
 
-    // Drop privileges
-    if (initgroups(pw->pw_name, gid) != 0) {
-        perror("initgroups");
-    }
-    if (setgid(gid) != 0) {
-        perror("setgid");
-    }
-    if (setuid(uid) != 0) {
-        perror("setuid");
+    // Drop privileges only when this listener was deliberately started as
+    // root. In the normal Qtile path it already runs as the selected user and
+    // already has that user's supplementary groups (including input).
+    if (getuid() == 0) {
+        if (initgroups(pw->pw_name, gid) != 0) {
+            perror("initgroups");
+            _exit(1);
+        }
+        if (setgid(gid) != 0) {
+            perror("setgid");
+            _exit(1);
+        }
+        if (setuid(uid) != 0) {
+            perror("setuid");
+            _exit(1);
+        }
+    } else if (getuid() != uid) {
+        std::cerr << "osm-powerd: refusing to launch osm-power as a different user "
+                  << "without privilege to switch UIDs\n";
+        _exit(1);
     }
 
     // At this point, getuid() should be the user; env has HOME/USER set.
@@ -257,7 +282,64 @@ static void reapChildren(int) {
     errno = savedErrno;
 }
 
+// Keep a single listener alive for this desktop user's session. Qtile may
+// run its startup_once hooks again after a WM restart; flock prevents a second
+// copy from grabbing the same physical key or opening duplicate menus.
+static int acquireInstanceLock() {
+    std::string path;
+    const char *runtimeDir = std::getenv("XDG_RUNTIME_DIR");
+    if (runtimeDir && runtimeDir[0] == '/') {
+        path = std::string(runtimeDir) + "/osm-powerd.lock";
+    } else {
+        path = "/tmp/osm-powerd-" + std::to_string(getuid()) + ".lock";
+    }
+
+    int fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        perror("osm-powerd: cannot open instance lock");
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        close(fd);
+        if (errno == EWOULDBLOCK || errno == EAGAIN)
+            std::cout << "osm-powerd: another listener is already running; exiting.\n";
+        else
+            perror("osm-powerd: cannot lock instance file");
+        return -1;
+    }
+    return fd; // Keep this descriptor open for the lifetime of the listener.
+}
+
+// CLOCK_BOOTTIME advances during suspend; CLOCK_MONOTONIC does not. Their
+// difference therefore jumps when the machine resumes. The first KEY_POWER
+// delivered after that jump is the wake gesture itself, not a request to open
+// the power menu. Suppress it so the lockscreen remains in front for auth.
+static bool getSuspendOffset(int64_t &offsetNs, int64_t &bootNs) {
+    struct timespec boot{}, mono{};
+    if (clock_gettime(CLOCK_BOOTTIME, &boot) < 0 ||
+        clock_gettime(CLOCK_MONOTONIC, &mono) < 0)
+        return false;
+    bootNs = static_cast<int64_t>(boot.tv_sec) * 1000000000LL + boot.tv_nsec;
+    const int64_t monoNs = static_cast<int64_t>(mono.tv_sec) * 1000000000LL + mono.tv_nsec;
+    offsetNs = bootNs - monoNs;
+    return true;
+}
+
 int main() {
+    // This process runs as the desktop user (who is in the input group), not
+    // setuid-root. It inherits DISPLAY/XAUTHORITY/D-Bus from the Qtile session.
+    const int instanceLockFd = acquireInstanceLock();
+    if (instanceLockFd < 0)
+        return 0;
+
+    int64_t lastSuspendOffsetNs = 0;
+    int64_t bootNowNs = 0;
+    if (!getSuspendOffset(lastSuspendOffsetNs, bootNowNs)) {
+        std::cerr << "osm-powerd: CLOCK_BOOTTIME/CLOCK_MONOTONIC unavailable; "
+                     "resume-event filtering is disabled.\n";
+    }
+    int64_t suppressPowerUntilBootNs = 0;
+
     std::vector<MonitoredDevice> devices;
 
     {
@@ -435,7 +517,26 @@ int main() {
             while ((r = read(fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
                 if (ev.type == EV_KEY &&
                     ev.code == KEY_POWER &&
-                    ev.value != 0) {  // press or repeat
+                    ev.value == 1) {  // initial press only; ignore key repeats
+
+                    int64_t currentSuspendOffsetNs = 0;
+                    if (getSuspendOffset(currentSuspendOffsetNs, bootNowNs)) {
+                        // A 250 ms offset jump is well above normal clock
+                        // drift and indicates that this event arrived after
+                        // the system resumed from a suspend state.
+                        if (currentSuspendOffsetNs > lastSuspendOffsetNs + 250000000LL) {
+                            suppressPowerUntilBootNs = bootNowNs + 2000000000LL;
+                            std::cout << "osm-powerd: resume detected; ignoring the "
+                                         "wake-button event to preserve the lockscreen.\n";
+                        }
+                        if (currentSuspendOffsetNs > lastSuspendOffsetNs)
+                            lastSuspendOffsetNs = currentSuspendOffsetNs;
+                    }
+                    if (suppressPowerUntilBootNs != 0 &&
+                        bootNowNs < suppressPowerUntilBootNs) {
+                        std::cout << "osm-powerd: ignored KEY_POWER during resume window.\n";
+                        continue;
+                    }
 
                     // Find which device this fd belongs to
                     const MonitoredDevice *src = nullptr;
