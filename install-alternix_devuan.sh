@@ -938,6 +938,7 @@ echo "[System] Adding flatpak Components.."
 sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
 echo "[System] Installing Flatpaks..."
+flatpak install -y --user https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref
 flatpak install -y flathub com.github.joseexposito.touche
 flatpak install -y flathub org.kde.kweather
 flatpak install -y flathub org.kde.qrca
