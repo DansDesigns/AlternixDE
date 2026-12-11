@@ -20,6 +20,15 @@
 #include <stdint.h>
 #include <sys/file.h>
 
+// Keep the established x86_64 ACPI Power Button reader independent from the
+// newer GPIO/SoC input-device handling used by ARM boards. The generic override
+// exists only to allow both paths to be syntax-checked on an x86_64 build host.
+#if defined(__x86_64__) && !defined(OSM_POWERD_FORCE_GENERIC_INPUT)
+#define OSM_POWERD_LEGACY_X86_INPUT 1
+#else
+#define OSM_POWERD_LEGACY_X86_INPUT 0
+#endif
+
 static const int MAX_EVENTS = 32;
 
 struct MonitoredDevice {
@@ -238,10 +247,12 @@ void run_osm_power_as_user() {
         setenv("XDG_RUNTIME_DIR", xdg.c_str(), 1);
     }
 
-    // Drop privileges only when this listener was deliberately started as
-    // root. In the normal Qtile path it already runs as the selected user and
-    // already has that user's supplementary groups (including input).
-    if (getuid() == 0) {
+    // The x86_64 installer intentionally installs osm-powerd setuid-root so
+    // it can read the ACPI Power Button event device. In that case getuid()
+    // still reports the desktop user while geteuid() is root. Drop effective
+    // root privileges in the child before launching the Qt UI. ARM builds run
+    // as the desktop user and simply keep their current UID.
+    if (geteuid() == 0) {
         if (initgroups(pw->pw_name, gid) != 0) {
             perror("initgroups");
             _exit(1);
@@ -282,9 +293,10 @@ static void reapChildren(int) {
     errno = savedErrno;
 }
 
-// Keep a single listener alive for this desktop user's session. Qtile may
-// run its startup_once hooks again after a WM restart; flock prevents a second
-// copy from grabbing the same physical key or opening duplicate menus.
+#if !OSM_POWERD_LEGACY_X86_INPUT
+// Keep a single listener alive for this desktop user's session on ARM. Qtile
+// may run startup_once hooks again after a WM restart; flock prevents a second
+// copy from grabbing the same GPIO input or opening duplicate menus.
 static int acquireInstanceLock() {
     std::string path;
     const char *runtimeDir = std::getenv("XDG_RUNTIME_DIR");
@@ -309,7 +321,9 @@ static int acquireInstanceLock() {
     }
     return fd; // Keep this descriptor open for the lifetime of the listener.
 }
+#endif // !OSM_POWERD_LEGACY_X86_INPUT
 
+#if !OSM_POWERD_LEGACY_X86_INPUT
 // CLOCK_BOOTTIME advances during suspend; CLOCK_MONOTONIC does not. Their
 // difference therefore jumps when the machine resumes. The first KEY_POWER
 // delivered after that jump is the wake gesture itself, not a request to open
@@ -324,10 +338,12 @@ static bool getSuspendOffset(int64_t &offsetNs, int64_t &bootNs) {
     offsetNs = bootNs - monoNs;
     return true;
 }
+#endif // !OSM_POWERD_LEGACY_X86_INPUT
 
 int main() {
-    // This process runs as the desktop user (who is in the input group), not
-    // setuid-root. It inherits DISPLAY/XAUTHORITY/D-Bus from the Qtile session.
+#if !OSM_POWERD_LEGACY_X86_INPUT
+    // ARM/CM4 listener: run as the desktop user and suppress the wake press
+    // after resume so the lockscreen remains in front for authentication.
     const int instanceLockFd = acquireInstanceLock();
     if (instanceLockFd < 0)
         return 0;
@@ -339,6 +355,7 @@ int main() {
                      "resume-event filtering is disabled.\n";
     }
     int64_t suppressPowerUntilBootNs = 0;
+#endif
 
     std::vector<MonitoredDevice> devices;
 
@@ -379,40 +396,26 @@ int main() {
         bool monitor = false;
         bool grab    = false;
 
-        // Any device with KEY_POWER or "Power Button" in name is interesting,
-        // BUT we only *trigger* osm-power from a device we've grabbed.
-        if (hasPowerKey || isPowerName) {
+#if OSM_POWERD_LEGACY_X86_INPUT
+        // Historical x86_64 behaviour: select the dedicated ACPI device by its
+        // "Power Button" name and exclusively grab that device. This avoids
+        // confusing KEY_POWER bits advertised by the Miix 520's full keyboard
+        // with the tablet's own physical power switch.
+        monitor = isPowerName;
+        grab = isPowerName;
+#else
+        // ARM/SoC boards may expose GPIO keys under names other than "Power
+        // Button" (for example gpio-keys or soc_button_array), so monitor any
+        // KEY_POWER-capable input but never grab a full keyboard or known
+        // virtual/lid/sleep devices.
+        if (hasPowerKey || isPowerName)
             monitor = true;
-        }
 
-        // GRAB CRITERION — DO NOT REVERT TO NAME-ONLY MATCH, AND DO NOT
-        // DROP THE isLikelyFullKeyboard() GUARD BELOW.
-        // Previously this only grabbed devices with the exact substring
-        // "Power Button" in their name. That works for the classic ACPI
-        // PWRB device, but tablets built to Microsoft's "Windows ACPI
-        // Design Guide for SoC Platforms" (Bay Trail / Cherry Trail —
-        // e.g. HP ElitePad) expose their power button via GPIO
-        // (soc_button_array / baytrail_button), and the exact name string
-        // can vary by firmware/driver version. Relying on the name alone
-        // meant those devices were "monitored" (logged) but never
-        // "grabbed" — and the trigger in main() only fires for grabbed
-        // devices — so presses were silently ignored. Grabbing based on
-        // real KEY_POWER capability (minus a small known-bad blocklist)
-        // is the reliable signal across platforms.
-        //
-        // BUT: many real keyboards (e.g. the Miix 520's detachable
-        // keyboard) also declare KEY_POWER in their capability bitmask
-        // even though they never send it, as part of a broad firmware
-        // key-set declaration. Grabbing one of those via EVIOCGRAB
-        // exclusively locks the whole keyboard away from X11/qtile until
-        // it's physically unplugged and replugged (which creates a fresh,
-        // ungrabbed device node — matching exactly that symptom). So:
-        // never grab anything that looks like an actual keyboard,
-        // regardless of what else it claims to support.
         if (hasPowerKey && !isBlockedPowerDevice(normName) &&
             !isLikelyFullKeyboard(fd)) {
             grab = true;
         }
+#endif
 
         if (!monitor) {
             close(fd);
@@ -515,10 +518,20 @@ int main() {
             ssize_t r;
 
             while ((r = read(fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
-                if (ev.type == EV_KEY &&
-                    ev.code == KEY_POWER &&
-                    ev.value == 1) {  // initial press only; ignore key repeats
-
+#if OSM_POWERD_LEGACY_X86_INPUT
+                // Historical x86_64 handling: accept both an initial press and
+                // a key-repeat event from the dedicated ACPI Power Button node.
+                const bool powerPressed = ev.type == EV_KEY &&
+                                          ev.code == KEY_POWER &&
+                                          ev.value != 0;
+#else
+                // ARM/CM4 handling: only the initial press is actionable.
+                const bool powerPressed = ev.type == EV_KEY &&
+                                          ev.code == KEY_POWER &&
+                                          ev.value == 1;
+#endif
+                if (powerPressed) {
+#if !OSM_POWERD_LEGACY_X86_INPUT
                     int64_t currentSuspendOffsetNs = 0;
                     if (getSuspendOffset(currentSuspendOffsetNs, bootNowNs)) {
                         // A 250 ms offset jump is well above normal clock
@@ -537,6 +550,7 @@ int main() {
                         std::cout << "osm-powerd: ignored KEY_POWER during resume window.\n";
                         continue;
                     }
+#endif
 
                     // Find which device this fd belongs to
                     const MonitoredDevice *src = nullptr;
