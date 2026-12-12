@@ -16,6 +16,7 @@
 #include <QTextStream>
 #include <QMessageBox>
 #include <QInputDialog>
+#include <QFileDialog>
 #include <QStandardPaths>
 #include <QElapsedTimer>
 #include <QCoreApplication>
@@ -81,19 +82,10 @@ static QString runCmd(const QString &cmd, int timeoutMs = 5000)
     return QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
 }
 
-// The bracketed first letter stops pgrep matching the /bin/sh that is running
-// the pgrep itself — without it these checks always report "running".
-static const char *WAYDROID_CONTAINER_CHECK =
-    "waydroid status 2>/dev/null | grep -Eiq '^[[:space:]]*Container:[[:space:]]*RUNNING' "
-    "&& echo running || echo stopped";
-static const char *WAYDROID_SESSION_CHECK =
-    "waydroid status 2>/dev/null | grep -Eiq '^[[:space:]]*Session:[[:space:]]*RUNNING' "
-    "&& echo running || echo stopped";
-
 // -----------------------------------------------------
 // Root privileges for setup actions. Alternix must authorize privileged
 // commands through osm-sudo's pattern/PIN flow, not passwordless sudo.
-// This shell preamble is shared by Wine and Waydroid installation actions.
+// This shell preamble authorizes Wine package installation actions.
 // -----------------------------------------------------
 static const char *SUDO_PREAMBLE =
     "if [ \"$(id -u)\" -eq 0 ]; then SUDOX=\"\"; "
@@ -104,7 +96,6 @@ static const char *SUDO_PREAMBLE =
 // Config — ~/.config/Alternix/osm-settings.conf (QSettings INI)
 //   Emulation/Runner        = wine | proton
 //   Emulation/ProtonBuild   = directory name of the selected Proton build
-//   Emulation/WaydroidImage = VANILLA | GAPPS
 // -----------------------------------------------------
 // Open the desktop that owns an emulation environment after an explicit
 // launch from Settings. No group changes are needed during auto-start.
@@ -125,27 +116,52 @@ static QSettings* cfg()
     return &s;
 }
 
-// Waydroid needs either binderfs (binder-control node) or the three legacy
-// character devices. Debian's 6.12 kernel builds binder as a module but leaves
-// CONFIG_ANDROID_BINDERFS unset, so the legacy path is the working one there.
-// Returns "binderfs", "legacy", or "none".
-static QString binderState()
+
+static QString atlExecutable()
 {
-    return runCmd(
-        "if [ -e /dev/binderfs/binder-control ]; then echo binderfs; "
-        "elif [ -e /dev/binder ] && [ -e /dev/hwbinder ] && [ -e /dev/vndbinder ]; then echo legacy; "
-        "elif [ -e /dev/anbox-binder ] && [ -e /dev/anbox-hwbinder ] && [ -e /dev/anbox-vndbinder ]; then echo anbox; "
-        "else echo none; fi").trimmed();
+    // Prefer the runtime built and managed by Alternix so the Settings page
+    // reports the same binary that the compatibility helper will launch.
+    const QString managed = QDir::homePath()
+        + "/.local/opt/Alternix/atl/bin/android-translation-layer";
+    if (QFileInfo(managed).isExecutable())
+        return managed;
+
+    QString found = QStandardPaths::findExecutable("android-translation-layer");
+    if (!found.isEmpty())
+        return found;
+
+    const QStringList candidates = {
+        QDir::homePath() + "/.local/bin/android-translation-layer",
+        "/usr/local/bin/android-translation-layer",
+        "/usr/bin/android-translation-layer"
+    };
+    for (const QString &candidate : candidates)
+        if (QFileInfo(candidate).isExecutable())
+            return candidate;
+    return QString();
 }
 
-// elogind normally provides /run/user/<uid>. If it is missing, Weston and
-// Waydroid still need somewhere to put their sockets.
-static QString runtimeDir()
+static QString atlHelper()
 {
-    QString rt = qEnvironmentVariable("XDG_RUNTIME_DIR");
-    if (rt.isEmpty() || !QFileInfo(rt).isDir())
-        rt = QString("/tmp/alternix-runtime-%1").arg(getuid());
-    return rt;
+    QString found = QStandardPaths::findExecutable("alternix-waydroid-session");
+    if (!found.isEmpty())
+        return found;
+    const QStringList candidates = {
+        QDir::homePath() + "/.local/bin/alternix-waydroid-session",
+        "/usr/local/bin/alternix-waydroid-session",
+        "/usr/bin/alternix-waydroid-session"
+    };
+    for (const QString &candidate : candidates)
+        if (QFileInfo(candidate).isExecutable())
+            return candidate;
+    return QString();
+}
+
+static QString shellQuote(const QString &value)
+{
+    QString escaped = value;
+    escaped.replace("'", "'\\''");
+    return "'" + escaped + "'";
 }
 
 static QString protonRoot()   { return QDir::homePath() + "/.local/share/Alternix/proton"; }
@@ -196,10 +212,10 @@ public:
 
 private:
     QStackedWidget *m_stack = nullptr;   // osm-settings page stack
-    QStackedWidget *m_inner = nullptr;   // main / windows setup / waydroid setup
+    QStackedWidget *m_inner = nullptr;   // main / windows setup / atl setup
     QLabel *m_title = nullptr;
 
-    QLabel *m_wayInfo  = nullptr;
+    QLabel *m_atlInfo  = nullptr;
     QLabel *m_wineInfo = nullptr;
 
     // Windows apps setup page
@@ -213,20 +229,19 @@ private:
     QPushButton *m_btnDelProton    = nullptr;
     QPushButton *m_btnConfigure    = nullptr;
 
-    // Waydroid setup page
-    QLabel      *m_wayStatus       = nullptr;
-    QLabel      *m_wayDetail       = nullptr;
-    QPushButton *m_imgVanilla      = nullptr;
-    QPushButton *m_imgGapps        = nullptr;
-    QPushButton *m_btnInstallWay   = nullptr;
-    QPushButton *m_btnInitWay      = nullptr;
-    QPushButton *m_btnBinder       = nullptr;
-    QPushButton *m_btnRemoveWay    = nullptr;
+    // Android Translation Layer setup page
+    QLabel      *m_atlStatus       = nullptr;
+    QLabel      *m_atlDetail       = nullptr;
+    QPushButton *m_btnInstallATL   = nullptr;
+    QPushButton *m_btnUpdateATL    = nullptr;
+    QPushButton *m_btnVersionATL   = nullptr;
+    QPushButton *m_btnInstallAPK   = nullptr;
+    QPushButton *m_btnRemoveATL    = nullptr;
 
     // page construction
     QWidget *buildMainPage();
     QWidget *buildWindowsPage();
-    QWidget *buildWaydroidPage();
+    QWidget *buildATLPage();
     void gotoPage(int idx);
 
     // helpers
@@ -235,16 +250,17 @@ private:
                  QString &output, int timeoutMs, const QString &progressFile = QString());
     void reportTask(QLabel *status, const QString &what, bool ok, const QString &output);
 
-    QString buildWaydroidInfoHtml();
+    QString buildATLInfoHtml();
+    QString atlVersion();
     QString buildWineInfoHtml();
 
-    void refreshWaydroid();
+    void refreshATL();
     void refreshWine();
     void refreshWindowsPage();
-    void refreshWaydroidPage();
+    void refreshATLPage();
 
-    void startWaydroid();
-    void stopWaydroid();
+    void launchAPK();
+    void stopATLApps();
 
     void stopWine();
 
@@ -256,11 +272,11 @@ private:
     void removeProton();
     void configureRunner();
 
-    void setWaydroidImage(const QString &img);
-    void installWaydroid();
-    void initWaydroid();
-    void fixBinder();
-    void removeWaydroid();
+    void installATL();
+    void updateATL();
+    void showATLVersion();
+    void installAPK();
+    void removeATL();
 };
 
 // -----------------------------------------------------
@@ -285,7 +301,7 @@ EmulationPage::EmulationPage(QStackedWidget *stack)
     m_inner = new QStackedWidget(this);
     m_inner->addWidget(buildMainPage());       // 0
     m_inner->addWidget(buildWindowsPage());    // 1
-    m_inner->addWidget(buildWaydroidPage());   // 2
+    m_inner->addWidget(buildATLPage());   // 2
     root->addWidget(m_inner);
 
     // Back button pinned at bottom — leaves a setup view first, then the page
@@ -310,7 +326,7 @@ EmulationPage::EmulationPage(QStackedWidget *stack)
     }
 
     // Initial info
-    refreshWaydroid();
+    refreshATL();
     refreshWine();
 }
 
@@ -340,50 +356,44 @@ QWidget* EmulationPage::buildMainPage()
     outerLay->setSpacing(30);
 
     // =================================================
-    // Waydroid card
+    // Android Translation Layer card
     // =================================================
-    QFrame *cardWaydroid = new QFrame(outer);
-    cardWaydroid->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
-    QVBoxLayout *wayLay = new QVBoxLayout(cardWaydroid);
-    wayLay->setContentsMargins(30, 30, 30, 30);
-    wayLay->setSpacing(16);
+    QFrame *cardATL = new QFrame(outer);
+    cardATL->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
+    QVBoxLayout *atlLay = new QVBoxLayout(cardATL);
+    atlLay->setContentsMargins(30, 30, 30, 30);
+    atlLay->setSpacing(16);
 
-    QLabel *wayLabel = new QLabel("Android apps (Waydroid)");
-    wayLabel->setAlignment(Qt::AlignCenter);
-    wayLabel->setStyleSheet("font-size:28px; font-weight:bold;");
-    wayLay->addWidget(wayLabel);
+    QLabel *atlLabel = new QLabel("Android apps (ATL)");
+    atlLabel->setAlignment(Qt::AlignCenter);
+    atlLabel->setStyleSheet("font-size:28px; font-weight:bold;");
+    atlLay->addWidget(atlLabel);
 
-    m_wayInfo = new QLabel("Loading...");
-    m_wayInfo->setWordWrap(true);
-    m_wayInfo->setAlignment(Qt::AlignCenter);
-    m_wayInfo->setStyleSheet(
+    m_atlInfo = new QLabel("Loading...");
+    m_atlInfo->setWordWrap(true);
+    m_atlInfo->setAlignment(Qt::AlignCenter);
+    m_atlInfo->setStyleSheet(
         "QLabel { background:#3a3a3a; border-radius:20px; font-size:24px; padding:20px; }"
     );
-    wayLay->addWidget(m_wayInfo);
+    atlLay->addWidget(m_atlInfo);
 
-    // Buttons row 1: Start / Stop
-    QHBoxLayout *wayBtnRow = new QHBoxLayout();
-    wayBtnRow->setSpacing(16);
+    QHBoxLayout *atlBtnRow = new QHBoxLayout();
+    atlBtnRow->setSpacing(16);
+    QPushButton *atlLaunch = makeBtn("Launch APK");
+    QPushButton *atlStop = makeBtn("Close Android apps", "#CC6666");
+    atlBtnRow->addWidget(atlLaunch);
+    atlBtnRow->addWidget(atlStop);
+    atlLay->addLayout(atlBtnRow);
 
-    QPushButton *wayStart = makeBtn("Start");
-    QPushButton *wayStop  = makeBtn("Stop", "#CC6666");
+    QHBoxLayout *atlBtnRow2 = new QHBoxLayout();
+    atlBtnRow2->setSpacing(16);
+    QPushButton *atlSetup = makeBtn("Install / setup");
+    QPushButton *atlRefresh = makeBtn("Refresh");
+    atlBtnRow2->addWidget(atlSetup);
+    atlBtnRow2->addWidget(atlRefresh);
+    atlLay->addLayout(atlBtnRow2);
 
-    wayBtnRow->addWidget(wayStart);
-    wayBtnRow->addWidget(wayStop);
-    wayLay->addLayout(wayBtnRow);
-
-    // Buttons row 2: Install / setup / Refresh
-    QHBoxLayout *wayBtnRow2 = new QHBoxLayout();
-    wayBtnRow2->setSpacing(16);
-
-    QPushButton *waySetup   = makeBtn("Install / setup");
-    QPushButton *wayRefresh = makeBtn("Refresh");
-
-    wayBtnRow2->addWidget(waySetup);
-    wayBtnRow2->addWidget(wayRefresh);
-    wayLay->addLayout(wayBtnRow2);
-
-    outerLay->addWidget(cardWaydroid);
+    outerLay->addWidget(cardATL);
 
     // =================================================
     // Windows apps card (Wine / Proton)
@@ -436,10 +446,10 @@ QWidget* EmulationPage::buildMainPage()
     scroll->setWidget(wrap);
 
     // Connections
-    connect(wayStart,   &QPushButton::clicked, this, [this]() { startWaydroid();  refreshWaydroid(); });
-    connect(wayStop,    &QPushButton::clicked, this, [this]() { stopWaydroid();   refreshWaydroid(); });
-    connect(wayRefresh, &QPushButton::clicked, this, [this]() { refreshWaydroid(); });
-    connect(waySetup,   &QPushButton::clicked, this, [this]() { gotoPage(2); });
+    connect(atlLaunch,  &QPushButton::clicked, this, [this]() { launchAPK(); });
+    connect(atlStop,    &QPushButton::clicked, this, [this]() { stopATLApps(); refreshATL(); });
+    connect(atlRefresh, &QPushButton::clicked, this, [this]() { refreshATL(); });
+    connect(atlSetup,   &QPushButton::clicked, this, [this]() { gotoPage(2); });
 
     connect(wineStop,    &QPushButton::clicked, this, [this]() { stopWine();   refreshWine(); });
     connect(wineRefresh, &QPushButton::clicked, this, [this]() { refreshWine(); });
@@ -608,9 +618,9 @@ QWidget* EmulationPage::buildWindowsPage()
 }
 
 // -----------------------------------------------------
-// Waydroid setup view
+// Android Translation Layer setup view
 // -----------------------------------------------------
-QWidget* EmulationPage::buildWaydroidPage()
+QWidget* EmulationPage::buildATLPage()
 {
     QScrollArea *scroll = new QScrollArea(this);
     scroll->setWidgetResizable(true);
@@ -630,7 +640,6 @@ QWidget* EmulationPage::buildWaydroidPage()
     outerLay->setContentsMargins(50, 30, 50, 30);
     outerLay->setSpacing(30);
 
-    // ---- Status card ----
     QFrame *cardStatus = new QFrame(outer);
     cardStatus->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
     QVBoxLayout *sLay = new QVBoxLayout(cardStatus);
@@ -642,102 +651,92 @@ QWidget* EmulationPage::buildWaydroidPage()
     sTitle->setStyleSheet("font-size:28px; font-weight:bold;");
     sLay->addWidget(sTitle);
 
-    m_wayDetail = new QLabel("Loading...");
-    m_wayDetail->setWordWrap(true);
-    m_wayDetail->setAlignment(Qt::AlignCenter);
-    m_wayDetail->setStyleSheet("QLabel { background:#3a3a3a; border-radius:20px; font-size:24px; padding:20px; }");
-    sLay->addWidget(m_wayDetail);
+    m_atlDetail = new QLabel("Loading...");
+    m_atlDetail->setWordWrap(true);
+    m_atlDetail->setAlignment(Qt::AlignCenter);
+    m_atlDetail->setStyleSheet("QLabel { background:#3a3a3a; border-radius:20px; font-size:24px; padding:20px; }");
+    sLay->addWidget(m_atlDetail);
 
-    m_wayStatus = new QLabel("");
-    m_wayStatus->setWordWrap(true);
-    m_wayStatus->setAlignment(Qt::AlignCenter);
-    m_wayStatus->setStyleSheet("QLabel { font-size:22px; }");
-    m_wayStatus->setVisible(false);
-    sLay->addWidget(m_wayStatus);
-
+    m_atlStatus = new QLabel("");
+    m_atlStatus->setWordWrap(true);
+    m_atlStatus->setAlignment(Qt::AlignCenter);
+    m_atlStatus->setStyleSheet("QLabel { font-size:22px; }");
+    m_atlStatus->setVisible(false);
+    sLay->addWidget(m_atlStatus);
     outerLay->addWidget(cardStatus);
 
-    // ---- Install card ----
-    QFrame *cardInstall = new QFrame(outer);
-    cardInstall->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
-    QVBoxLayout *iLay = new QVBoxLayout(cardInstall);
-    iLay->setContentsMargins(30, 30, 30, 30);
-    iLay->setSpacing(16);
+    QFrame *cardRuntime = new QFrame(outer);
+    cardRuntime->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
+    QVBoxLayout *rLay = new QVBoxLayout(cardRuntime);
+    rLay->setContentsMargins(30, 30, 30, 30);
+    rLay->setSpacing(16);
 
-    QLabel *iTitle = new QLabel("Install");
-    iTitle->setAlignment(Qt::AlignCenter);
-    iTitle->setStyleSheet("font-size:28px; font-weight:bold;");
-    iLay->addWidget(iTitle);
+    QLabel *rTitle = new QLabel("ATL runtime");
+    rTitle->setAlignment(Qt::AlignCenter);
+    rTitle->setStyleSheet("font-size:28px; font-weight:bold;");
+    rLay->addWidget(rTitle);
 
-    QLabel *iHelp = new QLabel(
-        "Waydroid runs Android apps in a container. It is optional — install it "
-        "only if you need Android apps. Setup order: Install, then Binder, then "
-        "Android system.");
-    iHelp->setWordWrap(true);
-    iHelp->setAlignment(Qt::AlignCenter);
-    iHelp->setStyleSheet("QLabel { background:#3a3a3a; border-radius:20px; font-size:22px; padding:16px; }");
-    iLay->addWidget(iHelp);
+    QLabel *rHelp = new QLabel(
+        "Builds Android Translation Layer natively for this machine. ATL does not "
+        "boot an Android image or run a container: each APK runs as its own Linux "
+        "desktop application. The initial build is substantial, so low-memory SBCs "
+        "use a conservative build-job limit. ATL is still evolving and some Android "
+        "APIs are incomplete, so compatibility varies by app.");
+    rHelp->setWordWrap(true);
+    rHelp->setAlignment(Qt::AlignCenter);
+    rHelp->setStyleSheet("QLabel { background:#3a3a3a; border-radius:20px; font-size:22px; padding:16px; }");
+    rLay->addWidget(rHelp);
 
-    QHBoxLayout *iRow = new QHBoxLayout();
-    iRow->setSpacing(16);
-    m_btnInstallWay = makeBtn("Install Waydroid");
-    m_btnBinder     = makeBtn("Set up binder");
-    iRow->addWidget(m_btnInstallWay);
-    iRow->addWidget(m_btnBinder);
-    iLay->addLayout(iRow);
+    QHBoxLayout *rRow = new QHBoxLayout();
+    rRow->setSpacing(16);
+    m_btnInstallATL = makeBtn("Build and install ATL");
+    m_btnUpdateATL  = makeBtn("Update ATL");
+    rRow->addWidget(m_btnInstallATL);
+    rRow->addWidget(m_btnUpdateATL);
+    rLay->addLayout(rRow);
 
-    outerLay->addWidget(cardInstall);
+    QHBoxLayout *rRow2 = new QHBoxLayout();
+    rRow2->setSpacing(16);
+    m_btnVersionATL = makeBtn("Version");
+    m_btnRemoveATL  = makeBtn("Remove runtime", "#CC6666");
+    rRow2->addWidget(m_btnVersionATL);
+    rRow2->addWidget(m_btnRemoveATL);
+    rLay->addLayout(rRow2);
+    outerLay->addWidget(cardRuntime);
 
-    // ---- Android image card ----
-    QFrame *cardImg = new QFrame(outer);
-    cardImg->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
-    QVBoxLayout *gLay = new QVBoxLayout(cardImg);
-    gLay->setContentsMargins(30, 30, 30, 30);
-    gLay->setSpacing(16);
+    QFrame *cardApps = new QFrame(outer);
+    cardApps->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
+    QVBoxLayout *aLay = new QVBoxLayout(cardApps);
+    aLay->setContentsMargins(30, 30, 30, 30);
+    aLay->setSpacing(16);
 
-    QLabel *gTitle = new QLabel("Android system image");
-    gTitle->setAlignment(Qt::AlignCenter);
-    gTitle->setStyleSheet("font-size:28px; font-weight:bold;");
-    gLay->addWidget(gTitle);
+    QLabel *aTitle = new QLabel("Android applications");
+    aTitle->setAlignment(Qt::AlignCenter);
+    aTitle->setStyleSheet("font-size:28px; font-weight:bold;");
+    aLay->addWidget(aTitle);
 
-    QLabel *gHelp = new QLabel(
-        "Vanilla is plain Android. GAPPS includes Google Play services and needs "
-        "the device to be registered with Google before Play will sign in. "
-        "Downloading the image needs about 1 GB and can take a while.");
-    gHelp->setWordWrap(true);
-    gHelp->setAlignment(Qt::AlignCenter);
-    gHelp->setStyleSheet("QLabel { background:#3a3a3a; border-radius:20px; font-size:22px; padding:16px; }");
-    gLay->addWidget(gHelp);
+    QLabel *aHelp = new QLabel(
+        "Choose an APK to register it with the Linux application menu. ATL uses "
+        "the XDG desktop portal for its application launcher and stores each app's "
+        "data separately in your Alternix user data directory.");
+    aHelp->setWordWrap(true);
+    aHelp->setAlignment(Qt::AlignCenter);
+    aHelp->setStyleSheet("QLabel { background:#3a3a3a; border-radius:20px; font-size:22px; padding:16px; }");
+    aLay->addWidget(aHelp);
 
-    QHBoxLayout *gRow = new QHBoxLayout();
-    gRow->setSpacing(16);
-    m_imgVanilla = makeBtn("Vanilla");
-    m_imgGapps   = makeBtn("GAPPS");
-    gRow->addWidget(m_imgVanilla);
-    gRow->addWidget(m_imgGapps);
-    gLay->addLayout(gRow);
-
-    QHBoxLayout *gRow2 = new QHBoxLayout();
-    gRow2->setSpacing(16);
-    m_btnInitWay   = makeBtn("Download Android system");
-    m_btnRemoveWay = makeBtn("Remove Waydroid", "#CC6666");
-    gRow2->addWidget(m_btnInitWay);
-    gRow2->addWidget(m_btnRemoveWay);
-    gLay->addLayout(gRow2);
-
-    outerLay->addWidget(cardImg);
+    m_btnInstallAPK = makeBtn("Install APK into applications menu");
+    aLay->addWidget(m_btnInstallAPK);
+    outerLay->addWidget(cardApps);
 
     wrapLay->addWidget(outer);
     wrapLay->addStretch();
     scroll->setWidget(wrap);
 
-    connect(m_imgVanilla,    &QPushButton::clicked, this, [this]() { setWaydroidImage("VANILLA"); });
-    connect(m_imgGapps,      &QPushButton::clicked, this, [this]() { setWaydroidImage("GAPPS");   });
-    connect(m_btnInstallWay, &QPushButton::clicked, this, [this]() { installWaydroid(); });
-    connect(m_btnBinder,     &QPushButton::clicked, this, [this]() { fixBinder();       });
-    connect(m_btnInitWay,    &QPushButton::clicked, this, [this]() { initWaydroid();    });
-    connect(m_btnRemoveWay,  &QPushButton::clicked, this, [this]() { removeWaydroid();  });
-
+    connect(m_btnInstallATL, &QPushButton::clicked, this, [this]() { installATL(); });
+    connect(m_btnUpdateATL,  &QPushButton::clicked, this, [this]() { updateATL(); });
+    connect(m_btnVersionATL, &QPushButton::clicked, this, [this]() { showATLVersion(); });
+    connect(m_btnInstallAPK, &QPushButton::clicked, this, [this]() { installAPK(); });
+    connect(m_btnRemoveATL,  &QPushButton::clicked, this, [this]() { removeATL(); });
     return scroll;
 }
 
@@ -748,16 +747,16 @@ void EmulationPage::gotoPage(int idx)
 
     if (m_title) {
         if (idx == 1)      m_title->setText("Windows apps");
-        else if (idx == 2) m_title->setText("Waydroid");
+        else if (idx == 2) m_title->setText("Android apps");
         else               m_title->setText("Emulation");
     }
 
     if (idx == 1) {
         refreshWindowsPage();
     } else if (idx == 2) {
-        refreshWaydroidPage();
+        refreshATLPage();
     } else {
-        refreshWaydroid();
+        refreshATL();
         refreshWine();
     }
 }
@@ -893,72 +892,53 @@ void EmulationPage::reportTask(QLabel *status, const QString &what, bool ok, con
     }
 }
 
-// Waydroid info — systemd services unavailable on Devuan, use process/CLI check instead
-QString EmulationPage::buildWaydroidInfoHtml()
+// Report the actual upstream revision recorded by the Alternix build helper.
+// ATL does not publish a reliable semantic version for every master commit;
+// the helper reports the checked-out commit IDs and the build timestamp.
+QString EmulationPage::atlVersion()
 {
-    QString hasWaydroid = runCmd("command -v waydroid >/dev/null 2>&1 && echo yes || echo no");
-    if (hasWaydroid.trimmed() != "yes") {
-        return "Waydroid is not installed.<br>"
-               "<span style='color:#FFAA00;'>Use Install / setup to add Android app support.</span>";
+    const QString helper = atlHelper();
+    if (helper.isEmpty())
+        return "Alternix ATL helper is not installed.";
+    return runCmd(shellQuote(helper) + " --version 2>&1", 10000);
+}
+
+// ATL status is based on the native executable and per-app processes.
+QString EmulationPage::buildATLInfoHtml()
+{
+    const QString executable = atlExecutable();
+    const QString version = atlVersion().toHtmlEscaped().replace("\n", "<br>");
+    if (executable.isEmpty()) {
+        return "ATL is not installed.<br>"
+               "<span style='color:#FFAA00;'>Use Build and install ATL to compile the native runtime.</span><br>"
+               "Version / upstream revision:<br>" + version;
     }
 
-    QString version = runCmd("waydroid -V 2>/dev/null");
-
-    // Container and session are separate processes and fail independently.
-    QString container = runCmd(WAYDROID_CONTAINER_CHECK);
-    QString session   = runCmd(WAYDROID_SESSION_CHECK);
-
-    // /dev/binderfs existing only means binderfs is mounted; Waydroid needs the
-    // control node, and some packages name the nodes anbox-* instead.
-    const QString bstate = binderState();
-    QString binder = (bstate == "binderfs") ? QString("binderfs")
-                   : (bstate == "legacy")   ? QString("binder, hwbinder, vndbinder")
-                   : (bstate == "anbox")    ? QString("anbox-binder, anbox-hwbinder, anbox-vndbinder")
-                                            : QString("missing");
-
-    const bool nested = qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY");
-    QString wayland = nested
-                    ? QString("nested Weston (X11 session)")
-                    : qEnvironmentVariable("WAYLAND_DISPLAY");
-
-    const bool inited = QFile::exists("/var/lib/waydroid/waydroid.cfg");
-
-    QString contColor = (container.trimmed() == "running") ? "#7CFC00" : "#FF5555";
-    QString sessColor = (session.trimmed()   == "running") ? "#7CFC00" : "#FF5555";
-    QString bindColor = (bstate != "none") ? "#7CFC00" : "#FF5555";
-    QString wayColor  = "#7CFC00";
-    QString initColor = inited ? "#7CFC00" : "#FF5555";
+    const QString dataDir = QDir::homePath() + "/.local/share/Alternix/android-apps";
+    const QDir installedDir(dataDir + "/_installed_apks_");
+    const QStringList apks = installedDir.entryList(QStringList() << "*.apk", QDir::Files, QDir::Name);
+    const QString running = runCmd("pgrep -u \"$(id -u)\" -fc '[a]ndroid-translation-layer' 2>/dev/null || true");
+    const QString helper = atlHelper();
 
     QString html;
-    html  = "Installed: <b>yes</b><br>";
-    html += "Version: " + version.toHtmlEscaped() + "<br>";
-    html += QString("Android system: <span style='color:%1;'>%2</span><br>")
-            .arg(initColor, inited ? "installed" : "not downloaded");
-    html += QString("Container: <span style='color:%1;'>%2</span><br>")
-            .arg(contColor, container.toHtmlEscaped());
-    html += QString("Session: <span style='color:%1;'>%2</span><br>")
-            .arg(sessColor, session.toHtmlEscaped());
-    html += QString("Binder: <span style='color:%1;'>%2</span><br>")
-            .arg(bindColor, binder.toHtmlEscaped());
-    html += QString("Wayland: <span style='color:%1;'>%2</span>")
-            .arg(wayColor, wayland.toHtmlEscaped());
-
-    if (!inited)
-        html += "<br><span style='color:#FFAA00;'>The Android system image has not "
-                "been downloaded yet. Use Install / setup.</span>";
-
-    if (nested
-        && runCmd("command -v weston >/dev/null 2>&1 && echo yes || echo no").trimmed() != "yes")
-        html += "<br><span style='color:#FFAA00;'>Weston is not installed. It is "
-                "needed to run Waydroid inside an X11 session.</span>";
-
-    const QString launcher = QStandardPaths::findExecutable("alternix-waydroid-session");
-    if (launcher.isEmpty())
-        html += "<br><span style='color:#FF5555;'>The Alternix Waydroid launcher is missing from PATH.</span>";
-    if (runCmd("command -v dbus-send >/dev/null 2>&1 && dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames >/dev/null 2>&1 && echo yes || echo no", 3000) != "yes")
-        html += "<br><span style='color:#FF5555;'>System D-Bus is not responding.</span>";
-
+    html += "Runtime: <span style='color:#7CFC00;'>installed</span><br>";
+    html += "Version / upstream revision:<br>" + version + "<br>";
+    html += "Executable: " + executable.toHtmlEscaped() + "<br>";
+    html += QString("Registered APKs: %1<br>").arg(apks.size());
+    html += "Running Android apps: " + running.toHtmlEscaped() + "<br>";
+    html += "App data: " + dataDir.toHtmlEscaped();
+    if (helper.isEmpty())
+        html += "<br><span style='color:#FF5555;'>Alternix ATL helper is missing from PATH.</span>";
+    if (!QFileInfo::exists(dataDir))
+        html += "<br><span style='color:#CCCCCC;'>App data will be created when the first APK is imported.</span>";
     return html;
+}
+
+void EmulationPage::showATLVersion()
+{
+    const QString version = atlVersion();
+    QMessageBox::information(this, "Android Translation Layer version",
+                             version.isEmpty() ? "No ATL version information is available." : version);
 }
 
 // Deeper Wine/Proton info (wineserver based)
@@ -1026,10 +1006,10 @@ QString EmulationPage::buildWineInfoHtml()
 // -----------------------------------------------------
 // Refresh functions
 // -----------------------------------------------------
-void EmulationPage::refreshWaydroid()
+void EmulationPage::refreshATL()
 {
-    if (m_wayInfo)
-        m_wayInfo->setText(buildWaydroidInfoHtml());
+    if (m_atlInfo)
+        m_atlInfo->setText(buildATLInfoHtml());
 }
 
 void EmulationPage::refreshWine()
@@ -1079,84 +1059,79 @@ void EmulationPage::refreshWindowsPage()
     refreshWine();
 }
 
-void EmulationPage::refreshWaydroidPage()
+void EmulationPage::refreshATLPage()
 {
-    const QString img = cfg()->value("Emulation/WaydroidImage", "VANILLA").toString();
-    setToggled(m_imgVanilla, img != "GAPPS");
-    setToggled(m_imgGapps,   img == "GAPPS");
-
-    const bool installed =
-        (runCmd("command -v waydroid >/dev/null 2>&1 && echo yes || echo no").trimmed() == "yes");
-    const bool inited = QFile::exists("/var/lib/waydroid/waydroid.cfg");
-
-    if (m_btnInstallWay)
-        m_btnInstallWay->setText(installed ? "Reinstall Waydroid" : "Install Waydroid");
-    if (m_btnInitWay) {
-        m_btnInitWay->setEnabled(installed);
-        m_btnInitWay->setText(inited ? "Re-download Android system" : "Download Android system");
-    }
-    if (m_btnRemoveWay)
-        m_btnRemoveWay->setEnabled(installed);
-
-    if (m_wayDetail)
-        m_wayDetail->setText(buildWaydroidInfoHtml());
-
-    refreshWaydroid();
+    const bool installed = !atlExecutable().isEmpty();
+    const QString managed = QDir::homePath()
+        + "/.local/opt/Alternix/atl/bin/android-translation-layer";
+    const bool managedInstall = QFileInfo(managed).isExecutable();
+    if (m_btnInstallATL)
+        m_btnInstallATL->setText(managedInstall ? "Rebuild / update ATL" : "Build and install ATL");
+    if (m_btnInstallAPK)
+        m_btnInstallAPK->setEnabled(installed);
+    if (m_btnUpdateATL)
+        m_btnUpdateATL->setEnabled(!atlHelper().isEmpty());
+    if (m_btnVersionATL)
+        m_btnVersionATL->setEnabled(!atlHelper().isEmpty());
+    // Do not offer to remove a runtime installed by the OS package manager.
+    if (m_btnRemoveATL)
+        m_btnRemoveATL->setEnabled(managedInstall);
+    if (m_atlDetail)
+        m_atlDetail->setText(buildATLInfoHtml());
+    refreshATL();
 }
 
 // -----------------------------------------------------
-// Start/Stop actions
+// Android Translation Layer launch/stop actions
 // -----------------------------------------------------
-// Devuan has no systemd unit for the container half. Waydroid is two long-lived
-// foreground processes: "waydroid container start" (root, owns the LXC
-// container — this is what the systemd unit used to run) and
-// "waydroid session start" (user). Neither returns, so both are launched
-// detached rather than waited on.
-void EmulationPage::startWaydroid()
+void EmulationPage::launchAPK()
 {
-    // Use the SAME helper as Qtile, so the desktop and Settings cannot start
-    // different Weston sessions or race a half-started container.
-    const QString helper = QStandardPaths::findExecutable("alternix-waydroid-session");
+    const QString apk = QFileDialog::getOpenFileName(
+        this, "Launch Android APK", QDir::homePath(), "Android packages (*.apk)");
+    if (apk.isEmpty())
+        return;
+
+    const QString helper = atlHelper();
     if (helper.isEmpty()) {
-        QMessageBox::warning(this, "Waydroid launcher missing",
-            "alternix-waydroid-session is not installed or not executable.\n\n"
-            "Install the updated launcher in /usr/local/bin together with this page. "
-            "The older embedded startup path has been removed because it masked errors.");
+        QMessageBox::warning(this, "ATL helper missing",
+            "alternix-waydroid-session is not installed or executable.\n\n"
+            "Install the updated helper in /usr/local/bin.");
         return;
     }
-    QString output;
-    // --show requests the Android UI even if a previous session was already
-    // running. Qtile's desktop-2 activation uses idempotent --start instead.
-    const QString cmd = QString("\"%1\" --show").arg(helper);
-    const bool ok = runTask(m_wayStatus, "Starting Waydroid", cmd, output, 240000);
-    if (!ok) {
-        // Include the real helper log (Waydroid/Weston/DBus/sudo failures).
-        const QString logPath = QDir::homePath() + "/.cache/Alternix/waydroid-session.log";
-        QFile log(logPath);
-        if (log.open(QIODevice::ReadOnly))
-            output += "\n\nRecent Waydroid log:\n" +
-                QString::fromLocal8Bit(log.readAll()).right(3000);
+    if (atlExecutable().isEmpty()) {
+        QMessageBox::warning(this, "ATL is not installed",
+            "Build and install Android Translation Layer from Install / setup first.");
+        return;
     }
-    reportTask(m_wayStatus, "Start Waydroid", ok, output);
-    if (ok) showEmulationDesktop("2");
-    refreshWaydroid();
-    refreshWaydroidPage();
+
+    // The helper first switches Qtile to group 2 (Android), then execs ATL.
+    // This keeps Settings launches consistent with menu-installed APKs.
+    if (!QProcess::startDetached(helper, QStringList() << "--launch" << apk)) {
+        QMessageBox::warning(this, "Could not launch APK",
+            "Alternix could not start Android Translation Layer.");
+        return;
+    }
+    if (m_atlStatus) {
+        m_atlStatus->setVisible(true);
+        m_atlStatus->setText(QString("<span style='color:#7CFC00;'>Launching %1.</span>")
+                             .arg(QFileInfo(apk).fileName().toHtmlEscaped()));
+    }
+    refreshATL();
 }
 
-void EmulationPage::stopWaydroid()
+void EmulationPage::stopATLApps()
 {
-    const QString helper = QStandardPaths::findExecutable("alternix-waydroid-session");
+    const QString helper = atlHelper();
     if (helper.isEmpty()) {
-        QMessageBox::warning(this, "Waydroid launcher missing",
-            "alternix-waydroid-session is not installed or not executable.");
+        QMessageBox::warning(this, "ATL helper missing",
+            "alternix-waydroid-session is not installed or executable.");
         return;
     }
     QString output;
-    const bool ok = runTask(m_wayStatus, "Stopping Waydroid",
-                             QString("\"%1\" --stop").arg(helper), output, 60000);
-    reportTask(m_wayStatus, "Stop Waydroid", ok, output);
-    refreshWaydroid();
-    refreshWaydroidPage();
+    const bool ok = runTask(m_atlStatus, "Closing Android apps",
+                            QString("\"%1\" --stop").arg(helper), output, 30000);
+    reportTask(m_atlStatus, "Close Android apps", ok, output);
+    refreshATLPage();
 }
 
 // Wine has no lifecycle to start — wineserver spawns on demand when a Windows
@@ -1399,211 +1374,97 @@ void EmulationPage::configureRunner()
 }
 
 // -----------------------------------------------------
-// Waydroid setup actions
+// Android Translation Layer setup actions
 // -----------------------------------------------------
-void EmulationPage::setWaydroidImage(const QString &img)
+void EmulationPage::installATL()
 {
-    cfg()->setValue("Emulation/WaydroidImage", img);
-    cfg()->sync();
-    refreshWaydroidPage();
-}
-
-void EmulationPage::installWaydroid()
-{
-    // Waydroid is not in Devuan/Debian main below Debian 14. On excalibur it
-    // lives in excalibur-backports; the waydro.id third-party repo is the
-    // fallback. That repo's setup script rejects Devuan codenames outright,
-    // so the Debian equivalent has to be passed explicitly.
-    const QString cmd = QString(SUDO_PREAMBLE) +
-        "CODENAME=$(. /etc/os-release 2>/dev/null; echo \"$VERSION_CODENAME\")\n"
-        "case \"$CODENAME\" in\n"
-        "  chimaera)  DEB=bullseye ;;\n"
-        "  daedalus)  DEB=bookworm ;;\n"
-        "  excalibur) DEB=trixie   ;;\n"
-        "  freia)     DEB=forky    ;;\n"
-        "  *)         DEB=\"$CODENAME\" ;;\n"
-        "esac\n"
-        "echo \"Distribution: ${CODENAME:-unknown} (Debian ${DEB:-unknown})\"\n"
-        "\n"
-        "$SUDOX env DEBIAN_FRONTEND=noninteractive apt-get update\n"
-        "\n"
-        "# 1. already available?\n"
-        "if apt-cache show waydroid >/dev/null 2>&1; then\n"
-        "  $SUDOX env DEBIAN_FRONTEND=noninteractive apt-get -y install waydroid\n"
-        "  exit 0\n"
-        "fi\n"
-        "\n"
-        "# 2. backports (Debian 13 / Devuan excalibur ships it here)\n"
-        "if [ -n \"$CODENAME\" ]; then\n"
-        "  echo \"Enabling ${CODENAME}-backports...\"\n"
-        "  echo \"deb http://deb.devuan.org/merged ${CODENAME}-backports main\" "
-        "| $SUDOX tee /etc/apt/sources.list.d/backports.list >/dev/null\n"
-        "  $SUDOX env DEBIAN_FRONTEND=noninteractive apt-get update\n"
-        "  if apt-cache show waydroid >/dev/null 2>&1; then\n"
-        "    $SUDOX env DEBIAN_FRONTEND=noninteractive apt-get -y "
-        "-t \"${CODENAME}-backports\" install waydroid\n"
-        "    exit 0\n"
-        "  fi\n"
-        "  echo \"Not in backports either; trying the Waydroid repository...\"\n"
-        "fi\n"
-        "\n"
-        "# 3. official third-party repo\n"
-        "if [ -z \"$DEB\" ]; then\n"
-        "  echo \"ERROR: could not work out which Debian release this is based on.\"\n"
-        "  exit 1\n"
-        "fi\n"
-        "if command -v curl >/dev/null 2>&1; then\n"
-        "  curl -fsSL --proto '=https' --tlsv1.2 https://repo.waydro.id/waydroid.gpg "
-        "| $SUDOX tee /usr/share/keyrings/waydroid.gpg >/dev/null\n"
-        "elif command -v wget >/dev/null 2>&1; then\n"
-        "  wget -qO- https://repo.waydro.id/waydroid.gpg "
-        "| $SUDOX tee /usr/share/keyrings/waydroid.gpg >/dev/null\n"
-        "else\n"
-        "  echo \"ERROR: neither curl nor wget is installed.\"\n"
-        "  exit 1\n"
-        "fi\n"
-        "echo \"deb [signed-by=/usr/share/keyrings/waydroid.gpg] https://repo.waydro.id/ $DEB main\" "
-        "| $SUDOX tee /etc/apt/sources.list.d/waydroid.list >/dev/null\n"
-        "$SUDOX env DEBIAN_FRONTEND=noninteractive apt-get update\n"
-        "if ! apt-cache show waydroid >/dev/null 2>&1; then\n"
-        "  echo \"ERROR: no waydroid package after adding the Waydroid repository for '$DEB'.\"\n"
-        "  exit 1\n"
-        "fi\n"
-        "$SUDOX env DEBIAN_FRONTEND=noninteractive apt-get -y install waydroid\n";
-
-    QString out;
-    const bool ok = runTask(m_wayStatus, "Installing Waydroid", cmd, out, 30 * 60 * 1000);
-    if (ok) {
-        // Weston is what lets Waydroid draw inside the X11 session.
-        QString wout;
-        const QString wcmd = QString(SUDO_PREAMBLE) +
-            "$SUDOX env DEBIAN_FRONTEND=noninteractive apt-get -y install weston dbus dbus-x11 lxc uidmap\n";
-        if (!runTask(m_wayStatus, "Installing Weston and D-Bus", wcmd, wout, 15 * 60 * 1000)) {
-            reportTask(m_wayStatus, "Install Weston and D-Bus", false, wout);
-            refreshWaydroidPage();
-            return;
-        }
-    }
-    reportTask(m_wayStatus, "Install Waydroid", ok, out);
-    refreshWaydroidPage();
-}
-
-// Binder setup. Two working configurations, tried in order: binderfs if the
-// kernel registers it, otherwise the legacy device nodes created by the
-// module's devices= parameter. Only errors if neither is reachable.
-void EmulationPage::fixBinder()
-{
-    const QString cmd = QString(SUDO_PREAMBLE) +
-        "KREL=$(uname -r)\n"
-        "echo \"Kernel: $KREL\"\n"
-        "\n"
-        "# modprobe/modinfo live in /sbin, which is not on a normal user PATH,\n"
-        "# so every module command goes through $SUDOX.\n"
-        "$SUDOX modprobe binder_linux devices=binder,hwbinder,vndbinder 2>&1 "
-        "|| $SUDOX modprobe binder devices=binder,hwbinder,vndbinder 2>&1 "
-        "|| $SUDOX modprobe binder_linux 2>&1 || true\n"
-        "\n"
-        "if grep -qw binder /proc/filesystems; then\n"
-        "  echo \"Using binderfs.\"\n"
-        "  $SUDOX mkdir -p /dev/binderfs\n"
-        "  mountpoint -q /dev/binderfs || $SUDOX mount -t binder none /dev/binderfs\n"
-        "  if ! grep -q \"/dev/binderfs\" /etc/fstab 2>/dev/null; then\n"
-        "    printf \"none\\t/dev/binderfs\\tbinder\\tnofail\\t0\\t0\\n\" "
-        "| $SUDOX tee -a /etc/fstab >/dev/null\n"
-        "  fi\n"
-        "  if ! grep -q \"^binder_linux\" /etc/modules 2>/dev/null; then\n"
-        "    echo binder_linux | $SUDOX tee -a /etc/modules >/dev/null\n"
-        "  fi\n"
-        "  if [ ! -e /dev/binderfs/binder-control ]; then\n"
-        "    echo \"ERROR: binderfs is mounted but binder-control is missing.\"\n"
-        "    exit 1\n"
-        "  fi\n"
-        "  echo \"binderfs ready.\"\n"
-        "  exit 0\n"
-        "fi\n"
-        "\n"
-        "if [ -e /dev/binder ] && [ -e /dev/hwbinder ] && [ -e /dev/vndbinder ]; then\n"
-        "  echo \"This kernel has no binderfs; using the legacy binder devices.\"\n"
-        "  # Make the devices= parameter stick across reboots.\n"
-        "  printf \"options binder_linux devices=binder,hwbinder,vndbinder\\n\" "
-        "| $SUDOX tee /etc/modprobe.d/waydroid-binder.conf >/dev/null\n"
-        "  if ! grep -q \"^binder_linux\" /etc/modules 2>/dev/null; then\n"
-        "    echo binder_linux | $SUDOX tee -a /etc/modules >/dev/null\n"
-        "  fi\n"
-        "  echo \"binder, hwbinder and vndbinder ready.\"\n"
-        "  exit 0\n"
-        "fi\n"
-        "\n"
-        "echo \"ERROR: no usable binder interface.\"\n"
-        "echo \"Nodes present: $(ls /dev/binder /dev/hwbinder /dev/vndbinder 2>/dev/null | tr '\\n' ' ')\"\n"
-        "CFG=/boot/config-$KREL\n"
-        "if [ -r \"$CFG\" ]; then\n"
-        "  grep -E 'ANDROID_BINDER' \"$CFG\" || echo \"$CFG sets no ANDROID_BINDER options.\"\n"
-        "fi\n"
-        "echo \"Modules in drivers/android:\"\n"
-        "ls /lib/modules/$KREL/kernel/drivers/android/ 2>/dev/null || echo \"  (directory missing)\"\n"
-        "$SUDOX modinfo binder_linux 2>&1 | head -n 3 || true\n"
-        "echo \"Fix: install anbox-modules-dkms, or build the kernel with\"\n"
-        "echo \"CONFIG_ANDROID_BINDER_IPC and CONFIG_ANDROID_BINDERFS.\"\n"
-        "exit 1\n";
-
-    QString out;
-    const bool ok = runTask(m_wayStatus, "Setting up binder", cmd, out, 3 * 60 * 1000);
-    reportTask(m_wayStatus, "Set up binder", ok, out);
-    refreshWaydroidPage();
-}
-
-void EmulationPage::initWaydroid()
-{
-    const bool inited = QFile::exists("/var/lib/waydroid/waydroid.cfg");
-    if (inited) {
-        if (QMessageBox::question(this, "Re-download Android system",
-                                  "The Android system is already installed.\n\n"
-                                  "Downloading it again replaces it and loses installed "
-                                  "Android apps. Continue?",
-                                  QMessageBox::Yes | QMessageBox::No,
-                                  QMessageBox::No) != QMessageBox::Yes)
-            return;
+    const QString helper = atlHelper();
+    if (helper.isEmpty()) {
+        QMessageBox::warning(this, "ATL helper missing",
+            "alternix-waydroid-session is not installed or executable.\n\n"
+            "Install the updated helper in /usr/local/bin before building ATL.");
+        return;
     }
 
-    const QString img = cfg()->value("Emulation/WaydroidImage", "VANILLA").toString();
-    QString args;
-    if (img == "GAPPS")
-        args += " -s GAPPS";
-    if (inited)
-        args += " -f";
-
-    const QString cmd = QString(SUDO_PREAMBLE) +
-        "set -e\n"
-        "$SUDOX waydroid init" + args + "\n";
-
     QString out;
-    const bool ok = runTask(m_wayStatus, "Downloading Android system (" + img + ")",
-                            cmd, out, 90 * 60 * 1000);
-    reportTask(m_wayStatus, "Download Android system", ok, out);
-    refreshWaydroidPage();
+    const QString cmd = QString("\"%1\" --install-runtime").arg(helper);
+    // Native ART/ATL builds are very large and can take several hours on a CM4.
+    // Keep the task alive until completion rather than imposing a short timeout.
+    const bool ok = runTask(m_atlStatus, "Building Android Translation Layer", cmd, out, 0);
+    reportTask(m_atlStatus, "Build and install ATL", ok, out);
+    refreshATLPage();
 }
 
-void EmulationPage::removeWaydroid()
+void EmulationPage::updateATL()
 {
-    if (QMessageBox::question(this, "Remove Waydroid",
-                              "Remove Waydroid and the downloaded Android system?\n\n"
-                              "Installed Android apps and their data will be deleted.",
-                              QMessageBox::Yes | QMessageBox::No,
-                              QMessageBox::No) != QMessageBox::Yes)
+    const QString helper = atlHelper();
+    if (helper.isEmpty()) {
+        QMessageBox::warning(this, "ATL helper missing",
+            "alternix-waydroid-session is not installed or executable.");
+        return;
+    }
+
+    QString out;
+    const QString cmd = shellQuote(helper) + " --update-runtime";
+    // Updating rebuilds the native stack after fast-forwarding upstream source.
+    // It is intentionally allowed to run without a short timeout on CM4-class SBCs.
+    const bool ok = runTask(m_atlStatus, "Updating Android Translation Layer", cmd, out, 0);
+    reportTask(m_atlStatus, "Update ATL", ok, out);
+    refreshATLPage();
+}
+
+void EmulationPage::installAPK()
+{
+    if (atlExecutable().isEmpty()) {
+        QMessageBox::warning(this, "ATL is not installed",
+            "Build and install Android Translation Layer first.");
+        return;
+    }
+
+    const QString apk = QFileDialog::getOpenFileName(
+        this, "Install Android APK", QDir::homePath(), "Android packages (*.apk)");
+    if (apk.isEmpty())
         return;
 
-    const QString cmd = QString(SUDO_PREAMBLE) +
-        "waydroid session stop >/dev/null 2>&1 || true\n"
-        "$SUDOX waydroid container stop >/dev/null 2>&1 || true\n"
-        "$SUDOX env DEBIAN_FRONTEND=noninteractive apt-get -y purge waydroid\n"
-        "$SUDOX rm -rf /var/lib/waydroid\n"
-        "rm -rf \"$HOME/.local/share/waydroid\"\n";
+    const QString helper = atlHelper();
+    if (helper.isEmpty()) {
+        QMessageBox::warning(this, "ATL helper missing",
+            "alternix-waydroid-session is not installed or executable.");
+        return;
+    }
 
     QString out;
-    const bool ok = runTask(m_wayStatus, "Removing Waydroid", cmd, out, 20 * 60 * 1000);
-    reportTask(m_wayStatus, "Remove Waydroid", ok, out);
-    refreshWaydroidPage();
+    const QString cmd = QString("\"%1\" --install %2")
+                            .arg(helper, shellQuote(apk));
+    const bool ok = runTask(m_atlStatus, "Registering Android application", cmd, out,
+                            5 * 60 * 1000);
+    reportTask(m_atlStatus, "Install APK", ok, out);
+    refreshATLPage();
+}
+
+void EmulationPage::removeATL()
+{
+    if (QMessageBox::question(
+            this, "Remove ATL runtime",
+            "Remove the installed ATL runtime and its build checkout?\n\n"
+            "Imported APKs, Android app data and desktop launchers will be left in place.\n"
+            "Those launchers will work again after ATL is installed at the same path.\n"
+            "Running Android apps will be closed first.",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+
+    const QString helper = atlHelper();
+    if (helper.isEmpty()) {
+        QMessageBox::warning(this, "ATL helper missing",
+            "alternix-waydroid-session is not installed or executable.");
+        return;
+    }
+
+    QString out;
+    const QString cmd = QString("\"%1\" --remove-runtime").arg(helper);
+    const bool ok = runTask(m_atlStatus, "Removing ATL runtime", cmd, out, 5 * 60 * 1000);
+    reportTask(m_atlStatus, "Remove ATL runtime", ok, out);
+    refreshATLPage();
 }
 
 // -----------------------------------------------------
