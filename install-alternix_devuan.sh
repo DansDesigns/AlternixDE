@@ -153,7 +153,9 @@ if ! sh -n "$ALT_ATL_HELPER" || \
    ! grep -Fq -- '--update-runtime' "$ALT_ATL_HELPER" || \
    ! grep -Fq -- '--version' "$ALT_ATL_HELPER" || \
    ! grep -Fq 'ALTERNIX_ANDROID_DESKTOP=2' "$ALT_ATL_HELPER" || \
-   ! grep -Fq 'switch_to_android_desktop' "$ALT_ATL_HELPER"; then
+   ! grep -Fq 'switch_to_android_desktop' "$ALT_ATL_HELPER" || \
+   ! grep -Fq 'patch_art_fake_log_format' "$ALT_ATL_HELPER" || \
+   ! grep -Fq 'unpatch_art_fake_log_format' "$ALT_ATL_HELPER"; then
     echo "ERROR: $ALT_ATL_HELPER is not the complete ATL launcher/update helper." >&2
     echo "Commit the ATL-enabled helper with Android desktop routing and version/update support." >&2
     exit 1
