@@ -254,11 +254,10 @@ def start_alternix_display_power():
 ## Three Alternix desktops ##
 #############################
 
-# 1 = native Linux desktop, 2 = Waydroid in nested Weston, 3 = Wine/Proton.
-# Do not freeze Waydroid when leaving group 2. The previous implementation
-# froze it on every exit but only attempted to resume it on the FIRST visit.
-# Keeping the container alive also avoids privileged prompts on navigation.
-_group_launches = {"2": None, "3": None}
+# 1 = native Linux desktop, 2 = native Android Translation Layer apps, 3 = Wine/Proton.
+# ATL starts each APK as an ordinary Linux process; no Android container or
+# background desktop daemon is required when switching to group 2.
+_group_launches = {"3": None}
 
 
 def _desktop_size():
@@ -283,16 +282,11 @@ def _start_group_desktop():
     env = os.environ.copy()
     env["ALTERNIX_DESKTOP_SIZE"] = _desktop_size()
     try:
-        if name == "2":
-            # Idempotent: the helper will reuse a running Weston and Android
-            # session or recover them if either one has stopped.
-            cmd = ["/usr/local/bin/alternix-waydroid-session", "--start"]
-        else:
-            # If Windows apps are already on desktop 3, do not cover them with
-            # a second virtual desktop. Empty desktop 3 opens the Wine shell.
-            if qtile.groups_map["3"].windows:
-                return
-            cmd = ["/usr/local/bin/alternix-exe", "--desktop"]
+        # Desktop 3 retains its existing Wine/Proton virtual desktop. Android
+        # group 2 is demand-driven: ATL apps open directly when their launcher runs.
+        if qtile.groups_map["3"].windows:
+            return
+        cmd = ["/usr/local/bin/alternix-exe", "--desktop"]
         _group_launches[name] = subprocess.Popen(
             cmd, env=env, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True,
@@ -308,7 +302,7 @@ def _activate_group():
 
 @hook.subscribe.startup_complete
 def _activate_initial_group():
-    # Also handle a saved Qtile session which boots directly into 2 or 3.
+    # Also handle a saved Qtile session which boots directly into desktop 3.
     _start_group_desktop()
 
 
@@ -319,10 +313,50 @@ def _wm_classes(client):
         return ()
 
 
-def _is_android_window(client):
-    # Weston is the single X11 surface containing the Waydroid GUI.
-    return any(c.startswith("weston") for c in _wm_classes(client))
+def _client_process_details(client):
+    """Return process identity plus inherited Alternix launch markers."""
+    try:
+        pid = int(client.get_pid())
+        if pid <= 0:
+            return "", "", "", b""
+        try:
+            proc_exe = os.path.basename(os.readlink(f"/proc/{pid}/exe")).lower()
+        except OSError:
+            proc_exe = ""
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmdline = f.read().replace(b"\0", b" ").decode("utf-8", "ignore").lower()
+        except OSError:
+            cmdline = ""
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8") as f:
+                comm = f.read().strip().lower()
+        except OSError:
+            comm = ""
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                environment = f.read()
+        except OSError:
+            environment = b""
+        return proc_exe, comm, cmdline, environment
+    except (AttributeError, TypeError, ValueError):
+        return "", "", "", b""
 
+
+def _is_android_window(client):
+    """Recognise ATL windows by WM_CLASS, process command and env marker."""
+    classes = _wm_classes(client)
+    if any("android-translation-layer" in c or c.startswith("atl-") for c in classes):
+        return True
+
+    proc_exe, comm, cmdline, environment = _client_process_details(client)
+    if b"ALTERNIX_ANDROID_DESKTOP=2" in environment:
+        return True
+    if proc_exe == "android-translation-layer" or comm.startswith("android-trans"):
+        return True
+    if "android-translation-layer" in cmdline and ".apk" in cmdline:
+        return True
+    return False
 
 def _is_osm_launcher_window(client):
     """Identify the OSM launcher by its X11 identity or owning process."""
@@ -432,8 +466,12 @@ def _pin_desktop_windows(client):
     if wm_type in {"desktop", "dock", "notification", "splash", "tooltip",
                    "menu", "dropdown_menu", "popup_menu"}:
         return
-    target = ("2" if _is_android_window(client) else
-              "3" if _is_windows_window(client) else "1")
+    if _is_android_window(client):
+        # Also catches ATL launched directly from a terminal or third-party
+        # launcher: bring the Android desktop forward and keep the app there.
+        client.togroup("2", switch_group=True)
+        return
+    target = "3" if _is_windows_window(client) else "1"
     client.togroup(target, switch_group=False)
 
 
