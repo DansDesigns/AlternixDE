@@ -36,6 +36,7 @@ BIONIC_REPO="https://gitlab.com/android_translation_layer/bionic_translation.git
 ART_REPO="https://gitlab.com/android_translation_layer/art_standalone.git"
 WOLFSSL_REPO="https://github.com/wolfSSL/wolfssl.git"
 WOLFSSL_TAG="v5.8.2-stable"
+ART_FAKE_LOG_PATCH_VERSION="2"
 
 mkdir -p "$CACHE_DIR"
 : >> "$LOG"
@@ -215,6 +216,7 @@ write_build_metadata() {
         printf 'bionic_commit=%s\n' "$(git -C "$ATL_SOURCE_ROOT/bionic_translation" rev-parse --short HEAD 2>/dev/null || echo unknown)"
         printf 'art_commit=%s\n' "$(git -C "$ATL_SOURCE_ROOT/art_standalone" rev-parse --short HEAD 2>/dev/null || echo unknown)"
         printf 'art_fake_log_format_patch=%s\n' "applied"
+        printf 'art_fake_log_c_compat_patch=%s\n' "$ART_FAKE_LOG_PATCH_VERSION"
         printf 'wolfssl_tag=%s\n' "$WOLFSSL_TAG"
     } > "$tmp_info"
     mv -f "$tmp_info" "$ATL_BUILD_INFO"
@@ -237,6 +239,7 @@ atl_version() {
                 bionic_commit) printf '  bionic_translation commit: %s\n' "$value" ;;
                 art_commit) printf '  art_standalone commit: %s\n' "$value" ;;
                 art_fake_log_format_patch) printf '  ART fake-log format fix: %s\n' "$value" ;;
+                art_fake_log_c_compat_patch) printf '  ART fake-log C compatibility patch: v%s\n' "$value" ;;
                 wolfssl_tag) printf '  wolfSSL release: %s\n' "$value" ;;
             esac
         done < "$ATL_BUILD_INFO"
@@ -407,12 +410,15 @@ PYCODE
 }
 
 
-# The current art_standalone checkout contains a broken FORMAT_THREAD printf:
-# "%%s%c..." prints a literal %s, so the first variadic argument (format_color)
-# is consumed by %c. GCC/Clang correctly reject the resulting type mismatch.
-# Undo our exact one-line local patch before git pull, then reapply it to the
-# fetched source. This keeps --update-runtime compatible with git pull --ff-only.
-unpatch_art_fake_log_format() {
+# art_standalone currently contains several C/C++ portability defects in
+# system/core/liblog/fake_log_device.c:
+#   * FORMAT_THREAD has an escaped %%s and therefore mismatched printf args.
+#   * bool/false/true are used without <stdbool.h>.
+#   * a C++ declaration-in-condition is used in a .c file.
+# Apply narrowly-scoped, reversible edits before compiling ART. The same patch
+# runs on fresh install and update, and is removed before git pull so the source
+# checkout remains fast-forwardable.
+unpatch_art_fake_log_compat() {
     source="$1/system/core/liblog/fake_log_device.c"
     [ -s "$source" ] || return 0
     if python3 - "$source" <<'PYCODE'
@@ -421,34 +427,58 @@ import sys
 
 path = pathlib.Path(sys.argv[1])
 source = path.read_text()
-broken = '"%%s%c(%5d:%5d) "'
-fixed = '"%s%c(%5d:%5d) "'
-count_broken = source.count(broken)
-count_fixed = source.count(fixed)
-if count_broken == 0 and count_fixed == 1:
-    path.write_text(source.replace(fixed, broken, 1))
-    print("Reversed Alternix ART fake-log compatibility patch before update")
-elif count_broken == 1 and count_fixed == 0:
-    print("ART fake-log source is already clean for upstream update")
-elif count_broken == 0 and count_fixed == 0:
-    print("ART fake-log format has changed upstream; no local patch to reverse")
-else:
-    raise SystemExit(
-        "Unexpected fake_log_device.c format string state "
-        f"(broken={count_broken}, fixed={count_fixed}); refusing an unsafe edit."
-    )
+
+# Reverse the FORMAT_THREAD change. Recognise the marker from patch v2 and the
+# unmarked one-line fix applied by the previous Alternix helper.
+import re
+format_comment = '/* Alternix ATL compatibility: pass format_color as the first conversion. */'
+format_fixed = '"%s%c(%5d:%5d) "'
+format_broken = '"%%s%c(%5d:%5d) "'
+marked_format = re.compile(r'(?m)^([ \t]*)' + re.escape(format_comment) + r'\n\1' + re.escape(format_fixed))
+source, marked_count = marked_format.subn(lambda m: m.group(1) + format_broken, source, count=1)
+if marked_count == 0:
+    legacy_format = re.compile(r'(?m)^([ \t]*)' + re.escape(format_fixed))
+    matches = list(legacy_format.finditer(source))
+    if len(matches) == 1 and format_broken not in source:
+        source = legacy_format.sub(lambda m: m.group(1) + format_broken, source, count=1)
+    elif len(matches) > 1 or source.count(format_broken) > 1:
+        raise SystemExit('Unexpected FORMAT_THREAD format-string state; refusing to reverse patch')
+
+# Reverse the C-compatible replacement of the C++-only declaration condition.
+condition_marker = '    /* Alternix ATL compatibility: keep this source valid C, not C++. */\n'
+condition_fixed = (
+    '    char *libblog_color = getenv("LIBLOG_COLOR");\n'
+    '    if (libblog_color != NULL) {'
+)
+condition_original = '    if (char *libblog_color = getenv("LIBLOG_COLOR")) {'
+if condition_marker + condition_fixed in source:
+    source = source.replace(condition_marker + condition_fixed,
+                            condition_original, 1)
+
+# Reverse only the include inserted by Alternix; leave any upstream include intact.
+source = source.replace('#include <stdbool.h> /* Alternix ATL C compatibility */\n', '', 1)
+
+# Reverse the small cache correctness fix only when our marker is present.
+cache_fix = (
+    '    /* Alternix ATL compatibility: mark the colour decision as cached. */\n'
+    '    cached = true;\n'
+)
+source = source.replace(cache_fix, '', 1)
+
+path.write_text(source)
+print('Reversed Alternix ART C compatibility patch before source update')
 PYCODE
     then
-        _log 'Prepared art_standalone fake log source for upstream update.'
+        _log 'Prepared art_standalone fake-log source for upstream update.'
         return 0
     else
-        _fail 'Could not safely reverse the art_standalone fake log patch before updating.'
+        _fail 'Could not safely reverse the art_standalone fake-log compatibility patch before updating.'
         return 1
     fi
 }
 
-# Fix only that exact upstream defect, idempotently, before compiling ART.
-patch_art_fake_log_format() {
+# Apply the ART fake-log fixes in an idempotent and source-specific manner.
+patch_art_fake_log_compat() {
     source="$1/system/core/liblog/fake_log_device.c"
     [ -s "$source" ] || {
         _fail "Could not find ART fake log source: $source"
@@ -460,29 +490,68 @@ import sys
 
 path = pathlib.Path(sys.argv[1])
 source = path.read_text()
-broken = '"%%s%c(%5d:%5d) "'
-fixed = '"%s%c(%5d:%5d) "'
-count_broken = source.count(broken)
-count_fixed = source.count(fixed)
-if count_broken == 1 and count_fixed == 0:
-    source = source.replace(broken, fixed, 1)
-    path.write_text(source)
-    print("Patched FORMAT_THREAD log prefix: removed the extra format escape")
-elif count_broken == 0 and count_fixed == 1:
-    print("FORMAT_THREAD log prefix already patched")
-elif count_broken == 0 and count_fixed == 0:
-    print("No legacy FORMAT_THREAD log format defect found in this upstream revision")
-else:
-    raise SystemExit(
-        "Unexpected fake_log_device.c format string state "
-        f"(broken={count_broken}, fixed={count_fixed}); refusing an unsafe edit."
-    )
+
+# 1. stdbool.h is required by static bool and the true/false literals.
+bool_include = '#include <stdbool.h> /* Alternix ATL C compatibility */\n'
+if bool_include not in source and '#include <stdbool.h>' not in source:
+    stdlib_include = '#include <stdlib.h>\n'
+    if source.count(stdlib_include) != 1:
+        raise SystemExit('Could not identify the unique stdlib include for the bool compatibility fix')
+    source = source.replace(stdlib_include, stdlib_include + bool_include, 1)
+elif source.count(bool_include) > 1:
+    raise SystemExit('Duplicate Alternix stdbool compatibility include')
+
+# 2. The file is compiled as C. C does not permit a declaration in an if
+# condition (that is a C++ construct), so declare the pointer separately.
+condition_original = '    if (char *libblog_color = getenv("LIBLOG_COLOR")) {'
+condition_marker = '    /* Alternix ATL compatibility: keep this source valid C, not C++. */\n'
+condition_fixed = (
+    '    char *libblog_color = getenv("LIBLOG_COLOR");\n'
+    '    if (libblog_color != NULL) {'
+)
+if condition_original in source:
+    if source.count(condition_original) != 1 or condition_fixed in source:
+        raise SystemExit('Unexpected LIBLOG_COLOR declaration state; refusing an unsafe edit')
+    source = source.replace(condition_original, condition_marker + condition_fixed, 1)
+elif condition_fixed not in source and 'getenv("LIBLOG_COLOR")' in source:
+    # A future upstream C-compatible variant is accepted without rewriting it.
+    if 'if (char *libblog_color = getenv("LIBLOG_COLOR"))' in source:
+        raise SystemExit('LIBLOG_COLOR declaration remains incompatible with C')
+
+# 3. FORMAT_THREAD must consume format_color with %s, not %%s.
+import re
+format_broken = '"%%s%c(%5d:%5d) "'
+format_fixed = '"%s%c(%5d:%5d) "'
+format_comment = '/* Alternix ATL compatibility: pass format_color as the first conversion. */'
+broken_format = re.compile(r'(?m)^([ \t]*)' + re.escape(format_broken))
+fixed_format = re.compile(r'(?m)^([ \t]*)' + re.escape(format_fixed))
+if format_comment not in source and broken_format.search(source):
+    matches = list(broken_format.finditer(source))
+    if len(matches) != 1 or fixed_format.search(source):
+        raise SystemExit('Unexpected FORMAT_THREAD format-string state; refusing an unsafe edit')
+    source = broken_format.sub(
+        lambda m: m.group(1) + format_comment + '\n' + m.group(1) + format_fixed,
+        source, count=1)
+elif len(list(fixed_format.finditer(source))) > 1:
+    raise SystemExit('Duplicate FORMAT_THREAD format-string; refusing an unsafe edit')
+
+# 4. should_colorize() declared a static cache flag but never set it. Mark it
+# only after the environment/TTY decision has been made.
+cache_return = '    return should_colorize;\n}'
+cache_marker = '    /* Alternix ATL compatibility: mark the colour decision as cached. */\n    cached = true;\n'
+if cache_marker not in source and cache_return in source:
+    # The return belongs to should_colorize; this exact source currently has one.
+    if source.count(cache_return) == 1 and 'static bool cached = false;' in source:
+        source = source.replace(cache_return, cache_marker + cache_return, 1)
+
+path.write_text(source)
+print('Applied ART fake-log C compatibility fixes (bool, C declaration, cache and printf format)')
 PYCODE
     then
-        _log 'Verified art_standalone fake_log_device.c format-string compatibility fix.'
+        _log "Verified art_standalone fake_log_device.c compatibility fixes (v$ART_FAKE_LOG_PATCH_VERSION)."
         return 0
     else
-        _fail 'Could not safely patch the art_standalone fake log format string.'
+        _fail 'Could not safely patch art_standalone fake_log_device.c.'
         return 1
     fi
 }
@@ -564,10 +633,10 @@ install_runtime() {
     clone_or_update_wolfssl "$WOLF"
     clone_or_update "$BIONIC_REPO" "$BIONIC"
     if [ -d "$ART/.git" ]; then
-        unpatch_art_fake_log_format "$ART"
+        unpatch_art_fake_log_compat "$ART"
     fi
     clone_or_update "$ART_REPO" "$ART"
-    patch_art_fake_log_format "$ART"
+    patch_art_fake_log_compat "$ART"
     unpatch_atl_desktop_launcher "$ATL"
     clone_or_update "$ATL_REPO" "$ATL"
     patch_atl_desktop_launcher "$ATL"
