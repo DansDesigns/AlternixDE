@@ -142,12 +142,35 @@ if ! grep -Fq 'The active rotation follows the geometry' \
     echo 'ERROR: Install the latest complete rotation monitor and controller in Alternix/scripts.' >&2
     exit 1
 fi
-# These three launch helpers are stored in the repository's Alternix/scripts,
-# not alongside this installer or in Alternix/apps. Check them before changing
-# the installed system; a failed copy must never look like a completed update.
+# These launch helpers are stored in Alternix/scripts. Validate the ATL
+# compatibility launcher before changing the installed system: the historical
+# filename is retained, but the implementation must be ATL-only and include
+# the ART fake-log compiler compatibility patch, runtime update/version
+# actions, APK desktop registration and Android-desktop routing.
 for alt_layer_script in alternix-touchscroll.py alternix-waydroid-session alternix-exe; do
     if [ ! -s "$ALT_INPUT_SOURCE_DIR/$alt_layer_script" ]; then
         echo "ERROR: Required Alternix script missing: $ALT_INPUT_SOURCE_DIR/$alt_layer_script" >&2
+        exit 1
+    fi
+done
+ALT_ATL_HELPER="$ALT_INPUT_SOURCE_DIR/alternix-waydroid-session"
+if ! bash -n "$ALT_ATL_HELPER"; then
+    echo "ERROR: ATL launcher has invalid shell syntax: $ALT_ATL_HELPER" >&2
+    exit 1
+fi
+for atl_required_marker in \
+    'patch_art_fake_log_format()' \
+    'FORMAT_THREAD log prefix already patched' \
+    'fixed = ' \
+    '"%s%c(%5d:%5d) "' \
+    'ALTERNIX_ANDROID_DESKTOP=2' \
+    'switch_to_android_desktop()' \
+    '--update-runtime' \
+    '--version' \
+    '--exec'; do
+    if ! grep -Fq -- "$atl_required_marker" "$ALT_ATL_HELPER"; then
+        echo "ERROR: ATL launcher is missing required feature/fix: $atl_required_marker" >&2
+        echo "Commit the updated ATL launcher to Alternix/scripts before running the updater." >&2
         exit 1
     fi
 done
@@ -1545,8 +1568,133 @@ then
 fi
     sudo chown "$ALT_VLC_USER:$(id -gn "$ALT_VLC_USER")" "$ALT_KEYBOARD_QTILE_USER_CONFIG" || exit 1
 else
-    echo "[Qtile] SBC/non-amd64 update: leaving the installed user and /etc/skel Qtile configs untouched."
+    echo "[Qtile] SBC/non-amd64 update: preserving architecture-specific Qtile settings."
 fi
+
+# ATL APKs are independent Linux windows, not a persistent Waydroid/Weston
+# desktop. Patch only Android window classification and desktop-2 startup in
+# the existing configs. This deliberately runs on BOTH amd64 and SBC systems:
+# it preserves ARM-specific display/compositor settings while ensuring that
+# ATL app windows are pinned to the Android group. Group 2 itself does not
+# start a container; the ATL wrapper switches there before every APK launch.
+echo "• Applying ATL Android desktop routing to Qtile configs..."
+if ! sudo python3 - "$ALT_VLC_HOME/.config/qtile/config.py" /etc/skel/.config/qtile/config.py <<'ALT_ATL_QTILE_ROUTING'
+import ast
+import re
+import sys
+from pathlib import Path
+
+new_group_runtime = '''_group_launches = {"3": None}
+
+
+def _start_group_desktop():
+    name = getattr(qtile.current_group, "name", "")
+    if name != "3":
+        return
+    previous = _group_launches["3"]
+    if previous is not None and previous.poll() is None:
+        return
+    # If Windows apps are already on desktop 3, do not cover them with a
+    # second virtual desktop. Empty desktop 3 opens the Wine shell.
+    if qtile.groups_map["3"].windows:
+        return
+    env = os.environ.copy()
+    env["ALTERNIX_DESKTOP_SIZE"] = _desktop_size()
+    try:
+        _group_launches["3"] = subprocess.Popen(
+            ["/usr/local/bin/alternix-exe", "--desktop"], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        print(f"Alternix desktop {name}: {exc}")
+
+
+'''
+
+new_android_match = '''def _is_android_window(client):
+    # Identify native ATL app windows from the launcher's inherited marker.
+    try:
+        pid = int(client.get_pid())
+        if pid <= 0:
+            return False
+        # The ATL wrapper exports this before exec(); Android app processes
+        # inherit it. Read /proc directly, without shelling out or trusting
+        # application-controlled window titles.
+        with open(f"/proc/{pid}/environ", "rb") as environ_file:
+            environment = environ_file.read().split(bytes((0,)))
+        if b"ALTERNIX_ANDROID_DESKTOP=2" in environment:
+            return True
+        # Also recognise the main ATL binary if proc environ is restricted.
+        executable = os.path.basename(os.readlink(f"/proc/{pid}/exe")).lower()
+        if executable == "android-translation-layer":
+            return True
+        with open(f"/proc/{pid}/cmdline", "rb") as command_file:
+            command_line = command_file.read().lower()
+        return b"android-translation-layer" in command_line
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+'''
+
+for filename in sys.argv[1:]:
+    path = Path(filename)
+    if not path.exists():
+        if path == Path(sys.argv[1]):
+            raise RuntimeError(f"The active user's Qtile config is missing: {path}")
+        print("[Qtile] No skeleton Qtile config exists yet; skipped:", path)
+        continue
+    if not path.is_file() or path.is_symlink():
+        raise RuntimeError(f"Refusing to patch a non-regular/symlink Qtile config: {path}")
+    contents = path.read_text(encoding="utf-8")
+
+    if 'Group("2", label="Android"' not in contents:
+        raise RuntimeError(f"Qtile config has no Android group 2: {path}")
+    if "Match(func=_is_android_window)" not in contents:
+        raise RuntimeError(f"Android group 2 is not matched by _is_android_window: {path}")
+    if "def _pin_desktop_windows(client):" not in contents or \
+            'client.togroup(target, switch_group=False)' not in contents:
+        raise RuntimeError(f"Qtile config has no safe new-window desktop pinning hook: {path}")
+
+    # Keep the existing screen sizing helper and hooks, but retire the old
+    # desktop-2 Waydroid startup. Replace only the launch-state block.
+    group_pattern = re.compile(
+        r"(?m)^_group_launches\s*=\s*\{[^\n]*\}\s*\n.*?(?=^@hook\.subscribe\.setgroup)",
+        re.S,
+    )
+    contents, group_count = group_pattern.subn(new_group_runtime, contents, count=1)
+    if group_count != 1:
+        raise RuntimeError(f"Could not identify the old/new desktop launch block: {path}")
+
+    android_pattern = re.compile(
+        r"(?ms)^def _is_android_window\(client\):\n.*?(?=^def _is_osm_launcher_window\(client\):)"
+    )
+    contents, android_count = android_pattern.subn(new_android_match, contents, count=1)
+    if android_count != 1:
+        raise RuntimeError(f"Could not identify the Android window classifier: {path}")
+
+    contents = contents.replace(
+        "# 1 = native Linux desktop, 2 = Waydroid in nested Weston, 3 = Wine/Proton.",
+        "# 1 = native Linux desktop, 2 = Android apps (ATL), 3 = Wine/Proton.",
+    )
+    contents = contents.replace(
+        "# Do not freeze Waydroid when leaving group 2. The previous implementation\n"
+        "# froze it on every exit but only attempted to resume it on the FIRST visit.\n"
+        "# Keeping the container alive also avoids privileged prompts on navigation.",
+        "# ATL applications launch independently; switching to desktop 2 does not\n"
+        "# start or manage a persistent Android container.",
+    )
+    ast.parse(contents, filename=str(path))
+    path.write_text(contents, encoding="utf-8")
+    print("[Qtile] Applied ATL Android-group routing:", path)
+ALT_ATL_QTILE_ROUTING
+then
+    echo "ERROR: Could not safely apply ATL Android desktop routing to Qtile." >&2
+    exit 1
+fi
+sudo chown "$ALT_VLC_USER:$(id -gn "$ALT_VLC_USER")" \
+    "$ALT_VLC_HOME/.config/qtile/config.py" || exit 1
 
 
 echo "• Updating osm-lockscreen..."
@@ -2001,7 +2149,7 @@ sudo install -o "$ALT_INPUT_USER" -g "$ALT_INPUT_GROUP" -m 0755 \
     "$ALT_INPUT_SOURCE_DIR/alternix-touchscroll.py" \
     "$ALT_INPUT_HOME/.local/bin/alternix-touchscroll.py" || exit 1
 
-echo "• Updating Android session from Alternix/scripts..."
+echo "• Updating ATL Android APK launcher from Alternix/scripts..."
 sudo install -m 0755 "$ALT_INPUT_SOURCE_DIR/alternix-waydroid-session" \
     /usr/local/bin/alternix-waydroid-session || exit 1
 
