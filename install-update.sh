@@ -159,9 +159,12 @@ if ! bash -n "$ALT_ATL_HELPER"; then
     exit 1
 fi
 for atl_required_marker in \
-    'patch_art_fake_log_format()' \
-    'FORMAT_THREAD log prefix already patched' \
-    'fixed = ' \
+    'ART_FAKE_LOG_PATCH_VERSION="2"' \
+    'patch_art_fake_log_compat()' \
+    'unpatch_art_fake_log_compat()' \
+    'keep this source valid C, not C++' \
+    '#include <stdbool.h>' \
+    'pass format_color as the first conversion' \
     '"%s%c(%5d:%5d) "' \
     'ALTERNIX_ANDROID_DESKTOP=2' \
     'switch_to_android_desktop()' \
