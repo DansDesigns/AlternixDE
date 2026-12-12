@@ -146,6 +146,28 @@ for alt_layer_script in alternix-touchscroll.py alternix-waydroid-session altern
     fi
 done
 
+# Keep the historical helper filename for compatibility, but require the ATL
+# implementation and its Android-desktop routing/update/version entry points.
+ALT_ATL_HELPER="$ALT_INPUT_SOURCE_DIR/alternix-waydroid-session"
+if ! sh -n "$ALT_ATL_HELPER" || \
+   ! grep -Fq -- '--update-runtime' "$ALT_ATL_HELPER" || \
+   ! grep -Fq -- '--version' "$ALT_ATL_HELPER" || \
+   ! grep -Fq 'ALTERNIX_ANDROID_DESKTOP=2' "$ALT_ATL_HELPER" || \
+   ! grep -Fq 'switch_to_android_desktop' "$ALT_ATL_HELPER"; then
+    echo "ERROR: $ALT_ATL_HELPER is not the complete ATL launcher/update helper." >&2
+    echo "Commit the ATL-enabled helper with Android desktop routing and version/update support." >&2
+    exit 1
+fi
+
+# The installed Qtile config must place all ATL apps on the dedicated Android
+# group and identify the helper's inherited process marker.
+if ! grep -Fq 'ALTERNIX_ANDROID_DESKTOP=2' "$ALT_PAPER_QTILE_SOURCE" || \
+   ! grep -Fq 'Group("2", label="Android"' "$ALT_PAPER_QTILE_SOURCE" || \
+   ! grep -Fq 'def _is_android_window(client):' "$ALT_PAPER_QTILE_SOURCE"; then
+    echo "ERROR: Qtile config is missing the ATL-only Android desktop rules." >&2
+    exit 1
+fi
+
 # Qt/Xlib compatibility: the overlay sources must import Xlib only AFTER
 # Qt headers. Xlib's Status/None macros otherwise cause hundreds of Qt5
 # compile errors on Devuan Excalibur. Detect stale source BEFORE building.
@@ -1483,9 +1505,14 @@ sudo install -o "$TARGET_USER" -g "$TARGET_GROUP" -m 0755 \
     "$ALT_INPUT_SOURCE_DIR/alternix-touchscroll.py" \
     "$TARGET_HOME/.local/bin/alternix-touchscroll.py" || exit 1
 
-echo "• [Configuring AlternixOS Android layer]..."
+echo "• [Configuring AlternixOS Android Translation Layer]..."
+# Retain the historical command filename so existing Qtile hooks and saved
+# desktop entries remain compatible; the installed script now drives ATL only.
 sudo install -m 0755 "$ALT_INPUT_SOURCE_DIR/alternix-waydroid-session" \
     /usr/local/bin/alternix-waydroid-session || exit 1
+
+echo "  ATL can be built, updated and version-checked in Settings > Emulation > Android apps."
+echo "  APK windows are launched on Qtile desktop 2 (Android); no Waydroid container/Binder setup is used."
 
 echo "• [Configuring AlternixOS Windows layer]..."
 sudo install -m 0755 "$ALT_INPUT_SOURCE_DIR/alternix-exe" \
