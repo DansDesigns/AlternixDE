@@ -1,277 +1,673 @@
 #!/bin/sh
-# alternix-waydroid-session — persistent Android desktop on Devuan / Qtile X11.
-# --start (default): start/reuse Waydroid, Weston and the Android UI
-# --show:             start/reuse and explicitly ask Android to show its UI
-# --stop:             stop Android and this helper's nested Weston
-# Root actions use osm-sudo (Alternix pattern/PIN), never passwordless sudo.
+# Alternix ATL compatibility launcher.
+#
+# The historical filename is intentionally retained because existing Qtile
+# configs and installed Alternix images may still call it.  Waydroid, its
+# container, Binder setup, Weston session and Android system image are no
+# longer used.  ATL launches each APK as an individual Linux desktop app.
+#
+# Supported actions:
+#   --start / --show       compatibility no-op; ATL apps launch on demand
+#   --launch <apk> [args]  run one APK directly
+#   --install <apk>        register an APK in the Linux applications menu
+#   --stop                 close this user's running ATL app processes
+#   --status / --list      show runtime and imported APK status
+#   --install-runtime      build and install ATL natively for this machine
+#   --update-runtime       fast-forward upstream source and rebuild ATL
+#   --version              show installed build and upstream commit versions
+#   --remove-runtime       remove the ATL build/runtime, preserving app data
+#
+# Privileged package installation is always authorized via osm-sudo.  Source
+# builds and the installed runtime live in the user's home directory.
 
-set -u
+set -eu
 
-LOG="$HOME/.cache/Alternix/waydroid-session.log"
-WLOG="$HOME/.cache/Alternix/weston.log"
-mkdir -p "$(dirname "$LOG")" || exit 1
+APP_NAME="Android Translation Layer"
+ATL_PREFIX="${HOME}/.local/opt/Alternix/atl"
+ATL_SOURCE_ROOT="${HOME}/.local/src/Alternix/atl"
+ATL_DATA_DIR="${HOME}/.local/share/Alternix/android-apps"
+ATL_BUILD_INFO="${ATL_PREFIX}/share/alternix/atl-build-info"
+SELF_PATH=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+CACHE_DIR="${HOME}/.cache/Alternix"
+LOG="${CACHE_DIR}/atl.log"
+BUILD_LOG="${CACHE_DIR}/atl-build.log"
+ATL_REPO="https://gitlab.com/android_translation_layer/android_translation_layer.git"
+BIONIC_REPO="https://gitlab.com/android_translation_layer/bionic_translation.git"
+ART_REPO="https://gitlab.com/android_translation_layer/art_standalone.git"
+WOLFSSL_REPO="https://github.com/wolfSSL/wolfssl.git"
+WOLFSSL_TAG="v5.8.2-stable"
 
-_log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
-_fail() { _log "ERROR: $*"; printf 'Waydroid: %s\n' "$*" >&2; return 1; }
-_status() { waydroid status 2>/dev/null || true; }
-_container_running() { _status | grep -Eiq '^[[:space:]]*Container:[[:space:]]*RUNNING'; }
-_session_running() { _status | grep -Eiq '^[[:space:]]*Session:[[:space:]]*RUNNING'; }
-_container_frozen() { _status | grep -Eiq '^[[:space:]]*Container:[[:space:]]*FROZEN'; }
+mkdir -p "$CACHE_DIR"
+: >> "$LOG"
 
-_root() {
+_log() {
+    printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"
+}
+
+_fail() {
+    _log "ERROR: $*" >&2
+    printf '%s: %s\n' "$APP_NAME" "$*" >&2
+    return 1
+}
+
+_tail_build_log() {
+    if [ -f "$BUILD_LOG" ]; then
+        printf '\n--- Recent build output ---\n'
+        tail -n 18 "$BUILD_LOG" || true
+    fi
+}
+
+run_step() {
+    label=$1
+    shift
+    _log "$label"
+    if "$@" >> "$BUILD_LOG" 2>&1; then
+        tail -n 4 "$BUILD_LOG" || true
+        return 0
+    else
+        rc=$?
+    fi
+    _log "FAILED: $label (exit $rc)" >&2
+    _tail_build_log >&2
+    return 1
+}
+
+run_step_at() {
+    label=$1
+    workdir=$2
+    shift 2
+    _log "$label"
+    if (cd "$workdir" && "$@") >> "$BUILD_LOG" 2>&1; then
+        tail -n 4 "$BUILD_LOG" || true
+        return 0
+    else
+        rc=$?
+    fi
+    _log "FAILED: $label (exit $rc)" >&2
+    _tail_build_log >&2
+    return 1
+}
+
+root_run() {
     if [ "$(id -u)" -eq 0 ]; then
         "$@"
     elif command -v osm-sudo >/dev/null 2>&1; then
         osm-sudo "$@"
     else
-        _fail 'osm-sudo is missing; root actions require Alternix authorization'
+        _fail 'osm-sudo is unavailable; package installation requires Alternix authorization'
     fi
 }
 
-_rt_setup() {
-    RT="${XDG_RUNTIME_DIR:-}"
-    if [ -z "$RT" ] || [ ! -d "$RT" ] ||
-       [ "$(stat -c %u "$RT" 2>/dev/null || echo unknown)" != "$(id -u)" ]; then
-        RT="/tmp/alternix-runtime-$(id -u)"
-        if [ -e "$RT" ] &&
-           [ "$(stat -c %u "$RT" 2>/dev/null || echo unknown)" != "$(id -u)" ]; then
-            _fail "Runtime directory belongs to another user: $RT" || return 1
+find_atl() {
+    if [ -x "$ATL_PREFIX/bin/android-translation-layer" ]; then
+        printf '%s\n' "$ATL_PREFIX/bin/android-translation-layer"
+        return 0
+    fi
+    command -v android-translation-layer 2>/dev/null || return 1
+}
+
+setup_session_bus() {
+    uid=$(id -u)
+    rt=${XDG_RUNTIME_DIR:-}
+    if [ -z "$rt" ] || [ ! -d "$rt" ] ||
+       [ "$(stat -c %u "$rt" 2>/dev/null || echo unknown)" != "$uid" ]; then
+        rt="/tmp/alternix-runtime-$uid"
+        if [ -e "$rt" ] && [ "$(stat -c %u "$rt" 2>/dev/null || echo unknown)" != "$uid" ]; then
+            _fail "Runtime directory belongs to another user: $rt"
+            return 1
         fi
-        (umask 077; mkdir -p "$RT") || return 1
+        (umask 077; mkdir -p "$rt") || return 1
     fi
-    chmod 700 "$RT" || return 1
-    export XDG_RUNTIME_DIR="$RT"
-    WSOCK="$RT/waydroid-0"
-    UI_MARKER="$RT/alternix-waydroid-ui-ready"
-}
+    chmod 700 "$rt" || return 1
+    export XDG_RUNTIME_DIR="$rt"
 
-# Serialize the Qtile autostart, Settings Start, and Stop actions. In particular
-# do not launch two Westons or two user sessions during the first Android boot.
-_lock() {
-    command -v flock >/dev/null 2>&1 || {
-        _fail 'flock (util-linux) is missing' || return 1
-    }
-    exec 9>"$RT/alternix-waydroid.lock"
-    flock -w 225 9 || { _fail 'Another Waydroid action is still running' || return 1; }
-}
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-send >/dev/null 2>&1; then
+        if dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+            / org.freedesktop.DBus.ListNames >/dev/null 2>&1; then
+            return 0
+        fi
+        unset DBUS_SESSION_BUS_ADDRESS
+    fi
 
-# Qtile should normally export DBUS_SESSION_BUS_ADDRESS. If it did not, use a
-# persistent, private bus (not a fresh dbus-launch for each workspace visit).
-_dbus_setup() {
     if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-        if [ -S "$RT/bus" ]; then
-            DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus"
+        if [ -S "$rt/bus" ]; then
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus"
         else
-            local_bus="$RT/alternix-waydroid-bus"
+            local_bus="$rt/alternix-atl-bus"
             if [ ! -S "$local_bus" ]; then
                 command -v dbus-daemon >/dev/null 2>&1 || {
-                    _fail 'D-Bus daemon is missing. Install dbus and dbus-x11.' || return 1
+                    _fail 'D-Bus is missing; install dbus and dbus-x11 to use ATL desktop integration'
+                    return 1
                 }
-                if ! dbus-daemon --session --address="unix:path=$local_bus" \
-                    --fork --print-address=1 >>"$LOG" 2>&1; then
-                    _fail 'Could not start the persistent user D-Bus session' || return 1
-                fi
+                dbus-daemon --session --address="unix:path=$local_bus" \
+                    --fork --nopidfile >> "$LOG" 2>&1 || {
+                    _fail 'Could not start the private ATL D-Bus session'
+                    return 1
+                }
             fi
             DBUS_SESSION_BUS_ADDRESS="unix:path=$local_bus"
         fi
         export DBUS_SESSION_BUS_ADDRESS
     fi
-    if command -v dbus-send >/dev/null 2>&1; then
-        dbus-send --session --print-reply --dest=org.freedesktop.DBus \
-            / org.freedesktop.DBus.ListNames >/dev/null 2>&1 || {
-            _fail 'User D-Bus session is not responding' || return 1
-        }
-        dbus-send --system --print-reply --dest=org.freedesktop.DBus \
-            / org.freedesktop.DBus.ListNames >/dev/null 2>&1 || {
-            _fail 'System D-Bus is not responding (enable the SysV dbus service)' || return 1
-        }
+
+    if command -v dbus-send >/dev/null 2>&1 &&
+       ! dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+            / org.freedesktop.DBus.ListNames >/dev/null 2>&1; then
+        _fail 'The ATL D-Bus session is not responding'
+        return 1
     fi
 }
 
-_weston_alive() {
-    [ -S "$WSOCK" ] &&
-        pgrep -u "$(id -u)" -f '[w]eston.*--socket=waydroid-0' >/dev/null 2>&1
+setup_atl_environment() {
+    setup_session_bus || return 1
+    export ALTERNIX_ATL_LAUNCHER="$SELF_PATH"
+    mkdir -p "$ATL_DATA_DIR"
+    export ANDROID_APP_DATA_DIR="$ATL_DATA_DIR"
+    # Qtile uses this inherited marker to pin ATL windows to its Android group.
+    export ALTERNIX_ANDROID_DESKTOP=2
+    ATL_LIB_PATH="$ATL_PREFIX/lib:$ATL_PREFIX/lib/art:$ATL_PREFIX/lib/java/dex/art/natives:$ATL_PREFIX/lib/java/dex/android_translation_layer/natives"
+    if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+        export LD_LIBRARY_PATH="$ATL_LIB_PATH:$LD_LIBRARY_PATH"
+    else
+        export LD_LIBRARY_PATH="$ATL_LIB_PATH"
+    fi
+    # GTK may otherwise select GLX on X11; ATL's EGL rendering path needs EGL.
+    if [ -n "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}gl-egl"
+    fi
 }
 
-# Qtile/X11 needs a nested Wayland compositor. Kiosk shell makes Android occupy
-# its output rather than revealing Weston's demo desktop and panel.
-_wayland_setup() {
-    NESTED=0
-    RESTART_SESSION=0
-    # The X11 Qtile desktop must use *its own* Weston, even if an unrelated
-    # WAYLAND_DISPLAY variable was inherited from a different session.
-    if [ -z "${DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-x11}" = 'wayland' ]; then
-        WL="${WAYLAND_DISPLAY:-}"
-        [ -n "$WL" ] || { _fail 'No Wayland or X11 display is available'; return 1; }
-        case "$WL" in
-            /*) [ -S "$WL" ] || { _fail "Missing Wayland socket: $WL"; return 1; } ;;
-            *)  [ -S "$RT/$WL" ] || { _fail "Missing Wayland socket: $RT/$WL"; return 1; } ;;
-        esac
+switch_to_android_desktop() {
+    qtile_cmd=$(command -v qtile 2>/dev/null || true)
+    if [ -z "$qtile_cmd" ] && [ -x "$HOME/.qtile_venv/bin/qtile" ]; then
+        qtile_cmd="$HOME/.qtile_venv/bin/qtile"
+    fi
+    if [ -z "$qtile_cmd" ]; then
+        _fail 'Qtile executable not found; refusing to launch an Android app outside the Android desktop'
+        return 1
+    fi
+    if ! "$qtile_cmd" cmd-obj -o group 2 -f toscreen >> "$LOG" 2>&1; then
+        _fail 'Could not switch Qtile to desktop 2 (Android); APK launch was cancelled'
+        return 1
+    fi
+    _log 'Qtile switched to desktop 2 (Android).'
+}
+
+component_revision() {
+    label=$1
+    directory=$2
+    if [ -d "$directory/.git" ]; then
+        revision=$(git -C "$directory" log -1 --format='%h (%cs)' 2>/dev/null || true)
+        [ -n "$revision" ] || revision='unknown revision'
+    else
+        revision='not checked out'
+    fi
+    printf '%s: %s\n' "$label" "$revision"
+}
+
+write_build_metadata() {
+    mkdir -p "$(dirname "$ATL_BUILD_INFO")"
+    tmp_info="${ATL_BUILD_INFO}.tmp"
+    {
+        printf 'build_date_utc=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+        printf 'architecture=%s\n' "$(uname -m)"
+        printf 'atl_commit=%s\n' "$(git -C "$ATL_SOURCE_ROOT/android_translation_layer" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        printf 'bionic_commit=%s\n' "$(git -C "$ATL_SOURCE_ROOT/bionic_translation" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        printf 'art_commit=%s\n' "$(git -C "$ATL_SOURCE_ROOT/art_standalone" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        printf 'wolfssl_tag=%s\n' "$WOLFSSL_TAG"
+    } > "$tmp_info"
+    mv -f "$tmp_info" "$ATL_BUILD_INFO"
+}
+
+atl_version() {
+    if atl_bin=$(find_atl); then
+        printf 'ATL runtime: installed\n'
+        printf 'Executable: %s\n' "$atl_bin"
+    else
+        printf 'ATL runtime: not installed\n'
+    fi
+    if [ -f "$ATL_BUILD_INFO" ]; then
+        printf 'Installed build information:\n'
+        while IFS='=' read -r key value; do
+            case "$key" in
+                build_date_utc) printf '  Built (UTC): %s\n' "$value" ;;
+                architecture) printf '  Architecture: %s\n' "$value" ;;
+                atl_commit) printf '  ATL upstream commit: %s\n' "$value" ;;
+                bionic_commit) printf '  bionic_translation commit: %s\n' "$value" ;;
+                art_commit) printf '  art_standalone commit: %s\n' "$value" ;;
+                wolfssl_tag) printf '  wolfSSL release: %s\n' "$value" ;;
+            esac
+        done < "$ATL_BUILD_INFO"
+    else
+        printf 'Upstream source checkouts:\n'
+        component_revision 'ATL' "$ATL_SOURCE_ROOT/android_translation_layer"
+        component_revision 'bionic_translation' "$ATL_SOURCE_ROOT/bionic_translation"
+        component_revision 'art_standalone' "$ATL_SOURCE_ROOT/art_standalone"
+        printf 'wolfSSL release: %s\n' "$WOLFSSL_TAG"
+    fi
+}
+
+atl_running() {
+    pgrep -u "$(id -u)" -f '[a]ndroid-translation-layer' >/dev/null 2>&1
+}
+
+stop_atl_apps() {
+    if ! atl_running; then
+        _log 'No running ATL app processes for this user.'
         return 0
     fi
-
-    command -v weston >/dev/null 2>&1 || {
-        _fail 'Weston is missing; install it from Settings > Emulation' || return 1
-    }
-    NESTED=1
-    WL=waydroid-0
-    if ! _weston_alive; then
-        # Remove a stale private socket only if no compositor owns it.
-        rm -f "$WSOCK" "$WSOCK.lock"
-        rm -f "$UI_MARKER" "$RT/alternix-waydroid-weston-stop"
-        RESTART_SESSION=1
-        screen="${ALTERNIX_DESKTOP_SIZE:-1280x720}"
-        case "$screen" in
-            *x*) width=${screen%x*}; height=${screen#*x} ;;
-            *) width=1280; height=720 ;;
-        esac
-        case "$width:$height" in
-            *[!0-9:]*|:*|*:) width=1280; height=720 ;;
-        esac
-        [ "$width" -ge 640 ] 2>/dev/null || width=1280
-        [ "$height" -ge 480 ] 2>/dev/null || height=720
-        _log "Starting Weston X11 kiosk ($width x $height)"
-        (
-            weston --backend=x11-backend.so --shell=kiosk-shell.so \
-                --socket=waydroid-0 --width="$width" --height="$height" >"$WLOG" 2>&1
-            code=$?
-            if [ "$code" -ne 0 ] && [ ! -e "$RT/alternix-waydroid-weston-stop" ]; then
-                _log "Weston kiosk exited ($code); trying its default shell"
-                weston --backend=x11-backend.so --socket=waydroid-0 \
-                    --width="$width" --height="$height" >>"$WLOG" 2>&1
-            fi
-        ) </dev/null 9>&- &
-        i=0
-        while [ "$i" -lt 50 ]; do
-            if _weston_alive; then break; fi
-            sleep 0.2
-            i=$((i + 1))
-        done
-        if ! _weston_alive; then
-            _fail "Weston did not open its Wayland socket. See $WLOG" || return 1
-        fi
-    fi
-    export WAYLAND_DISPLAY="$WL"
-}
-
-_start_container() {
-    _container_running && return 0
-    _log 'Starting root Waydroid container'
-    failure="$RT/alternix-waydroid-container-failed"
-    rm -f "$failure"
-    (
-        if ! _root waydroid container start >>"$LOG" 2>&1; then
-            _log 'ERROR: Waydroid container command failed'
-            : >"$failure"
-        fi
-    ) </dev/null 9>&- &
+    _log 'Sending SIGTERM to this user’s ATL applications.'
+    pkill -TERM -u "$(id -u)" -f '[a]ndroid-translation-layer' 2>/dev/null || true
     i=0
-    while [ "$i" -lt 90 ]; do
-        _container_running && { rm -f "$failure"; return 0; }
-        [ ! -e "$failure" ] || {
-            _fail "Container start failed; see $LOG" || return 1
+    while [ "$i" -lt 8 ]; do
+        atl_running || {
+            _log 'All ATL application processes have closed.'
+            return 0
         }
         sleep 1
         i=$((i + 1))
     done
-    _fail "Container did not reach RUNNING. Check $LOG and /var/lib/waydroid/waydroid.log"
+    _log 'Some ATL processes did not exit; sending SIGKILL.'
+    pkill -KILL -u "$(id -u)" -f '[a]ndroid-translation-layer' 2>/dev/null || true
+    sleep 1
+    if atl_running; then
+        _fail 'One or more ATL processes are still running.'
+        return 1
+    fi
+    _log 'All ATL application processes have closed.'
 }
 
-_start_session() {
-    _session_running && return 0
-    _log "Starting Android user session on $WAYLAND_DISPLAY"
-    failure="$RT/alternix-waydroid-session-failed"
-    rm -f "$failure"
-    (
-        if ! waydroid session start >>"$LOG" 2>&1; then
-            _log 'ERROR: Waydroid user session exited unsuccessfully'
-            : >"$failure"
-        fi
-    ) </dev/null 9>&- &
-    i=0
-    while [ "$i" -lt 90 ]; do
-        _session_running && { rm -f "$failure"; return 0; }
-        [ ! -e "$failure" ] || {
-            _fail "User session failed; see $LOG" || return 1
-        }
-        sleep 1
-        i=$((i + 1))
-    done
-    _fail "Android session did not reach RUNNING. Check $LOG"
+clone_or_update() {
+    url=$1
+    destination=$2
+    if [ -d "$destination/.git" ]; then
+        run_step "Updating $(basename "$destination") source" \
+            git -C "$destination" pull --ff-only
+    elif [ -e "$destination" ]; then
+        _fail "Source path exists but is not a Git checkout: $destination"
+        return 1
+    else
+        mkdir -p "$(dirname "$destination")"
+        run_step "Cloning $(basename "$destination")" \
+            git clone --depth 1 "$url" "$destination"
+    fi
 }
 
-_show_ui() {
-    # Once started in the current Weston, don't create more Android full-UI
-    # clients on every desktop switch. --show explicitly requests reopening.
-    if [ "$ACTION" != '--show' ] && [ -e "$UI_MARKER" ]; then
+meson_setup() {
+    builddir=$1
+    srcdir=$2
+    shift 2
+    if [ -f "$builddir/meson-private/coredata.dat" ]; then
+        meson setup --reconfigure "$builddir" "$srcdir" "$@"
+    else
+        meson setup "$builddir" "$srcdir" "$@"
+    fi
+}
+
+clone_or_update_wolfssl() {
+    destination=$1
+    if [ -d "$destination/.git" ]; then
+        run_step 'Fetching pinned wolfSSL release' \
+            git -C "$destination" fetch --depth 1 origin "refs/tags/$WOLFSSL_TAG:refs/tags/$WOLFSSL_TAG"
+        run_step 'Checking out pinned wolfSSL release' \
+            git -C "$destination" checkout --force "$WOLFSSL_TAG"
+    elif [ -e "$destination" ]; then
+        _fail "wolfSSL source path exists but is not a Git checkout: $destination"
+        return 1
+    else
+        mkdir -p "$(dirname "$destination")"
+        run_step 'Cloning pinned wolfSSL release' \
+            git clone --depth 1 --branch "$WOLFSSL_TAG" --single-branch "$WOLFSSL_REPO" "$destination"
+    fi
+}
+
+patch_atl_desktop_launcher() {
+    main_source="$1/src/main-executable/main.c"
+    [ -f "$main_source" ] || {
+        _fail "Could not find ATL main source file: $main_source"
+        return 1
+    }
+    _log 'Patching ATL desktop entries to launch through the Android-desktop wrapper.'
+    if python3 - "$main_source" <<'PYCODE'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+source = path.read_text()
+needle = '\t\tg_string_append_printf(exec_cmd, "%s ", d->prgname);'
+legacy = (
+    '\t\tconst char *alternix_launcher = getenv("ALTERNIX_ATL_LAUNCHER");\n'
+    '\t\tg_string_append_printf(exec_cmd, "%s ", alternix_launcher ? alternix_launcher : d->prgname);'
+)
+current = (
+    '\t\tconst char *alternix_launcher = getenv("ALTERNIX_ATL_LAUNCHER");\n'
+    '\t\tif (alternix_launcher) {\n'
+    '\t\t\tg_string_append_printf(exec_cmd, "%s --exec ", alternix_launcher);\n'
+    '\t\t} else {\n'
+    '\t\t\tg_string_append_printf(exec_cmd, "%s ", d->prgname);\n'
+    '\t\t}'
+)
+if current in source:
+    raise SystemExit(0)
+if legacy in source:
+    path.write_text(source.replace(legacy, current, 1))
+elif 'ALTERNIX_ATL_LAUNCHER' in source:
+    raise SystemExit("An unrecognised older Alternix ATL patch exists; refusing to overwrite it.")
+elif needle in source:
+    path.write_text(source.replace(needle, current, 1))
+else:
+    raise SystemExit("Could not find ATL main source Exec command; upstream source layout changed.")
+PYCODE
+    then
+        return 0
+    else
+        _fail 'Could not patch the ATL desktop launcher command.'
+        return 1
+    fi
+}
+
+unpatch_atl_desktop_launcher() {
+    main_source="$1/src/main-executable/main.c"
+    [ -f "$main_source" ] || return 0
+    if python3 - "$main_source" <<'PYCODE'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+source = path.read_text()
+current = (
+    '\t\tconst char *alternix_launcher = getenv("ALTERNIX_ATL_LAUNCHER");\n'
+    '\t\tif (alternix_launcher) {\n'
+    '\t\t\tg_string_append_printf(exec_cmd, "%s --exec ", alternix_launcher);\n'
+    '\t\t} else {\n'
+    '\t\t\tg_string_append_printf(exec_cmd, "%s ", d->prgname);\n'
+    '\t\t}'
+)
+legacy = (
+    '\t\tconst char *alternix_launcher = getenv("ALTERNIX_ATL_LAUNCHER");\n'
+    '\t\tg_string_append_printf(exec_cmd, "%s ", alternix_launcher ? alternix_launcher : d->prgname);'
+)
+original = '\t\tg_string_append_printf(exec_cmd, "%s ", d->prgname);'
+if current in source:
+    path.write_text(source.replace(current, original, 1))
+elif legacy in source:
+    path.write_text(source.replace(legacy, original, 1))
+elif 'ALTERNIX_ATL_LAUNCHER' in source:
+    raise SystemExit("Unrecognised Alternix ATL launcher patch; refusing to modify source.")
+PYCODE
+    then
+        _log 'Reversed the previous Alternix ATL launcher patch before updating upstream source.'
+        return 0
+    else
+        _fail 'Could not safely reverse the Alternix ATL desktop launcher patch.'
+        return 1
+    fi
+}
+
+choose_jobs() {
+    # Keep compiler memory use modest on CM4-class systems.  ART is particularly
+    # large; more parallelism is not always faster on small SBCs.
+    mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 4096000)
+    cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+    [ -n "$mem_kb" ] || mem_kb=4096000
+    [ -n "$cpus" ] || cpus=1
+    mem_mb=$((mem_kb / 1024))
+    jobs=$((mem_mb / 3072))
+    [ "$jobs" -ge 1 ] || jobs=1
+    [ "$jobs" -le 4 ] || jobs=4
+    [ "$jobs" -le "$cpus" ] || jobs=$cpus
+    [ "$jobs" -ge 1 ] || jobs=1
+    printf '%s\n' "$jobs"
+}
+
+install_runtime() {
+    case "$(uname -m)" in
+        x86_64|aarch64) ;;
+        *) _fail "ATL native build is not configured for this CPU architecture: $(uname -m)"; return 1 ;;
+    esac
+
+    if ! command -v apt-get >/dev/null 2>&1; then
+        _fail 'This installer currently supports Debian/Devuan systems using apt-get.'
+        return 1
+    fi
+
+    : > "$BUILD_LOG"
+    _log 'Installing native build dependencies (privileged packages use osm-sudo).'
+    root_run env DEBIAN_FRONTEND=noninteractive apt-get update >> "$BUILD_LOG" 2>&1 || {
+        _tail_build_log
+        _fail 'apt-get update failed.'
+        return 1
+    }
+    root_run env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        build-essential git ca-certificates curl pkg-config meson ninja-build \
+        default-jdk python-is-python3 maven make autoconf automake libtool \
+        gperf bison flex gettext perl zip unzip \
+        libglib2.0-dev libgtk-4-dev libasound2-dev libcap-dev libopenxr-dev libportal-dev \
+        libsqlite3-dev libavcodec-dev libdrm-dev libgudev-1.0-dev libswscale-dev \
+        libwebkitgtk-6.0-dev libsecret-1-dev libspeechd-dev \
+        libvulkan-dev libwayland-dev wayland-protocols libfontconfig1-dev \
+        libegl-dev libgl-dev libbsd-dev libunwind-dev libelf-dev libicu-dev \
+        libssl-dev libexpat1-dev liblz4-dev liblzma-dev libcap-dev \
+        dbus dbus-x11 xdg-desktop-portal xdg-desktop-portal-gtk desktop-file-utils >> "$BUILD_LOG" 2>&1 || {
+        _tail_build_log
+        _fail 'Could not install the ATL build dependencies. Check that this Devuan/Debian release provides GTK4 and WebKitGTK 6.0 development packages.'
+        return 1
+    }
+
+    if ! command -v meson >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+        _fail 'Meson or Ninja is still missing after installing build dependencies.'
+        return 1
+    fi
+    if ! pkg-config --atleast-version=4.14 gtk4; then
+        _fail 'ATL requires GTK 4.14 or newer. This OS release provides an older GTK4; upgrade the OS or use a repository that supplies GTK 4.14+ before building ATL.'
+        return 1
+    fi
+    if ! pkg-config --atleast-version=1.8.0 libunwind; then
+        _fail 'ATL bionic_translation requires libunwind 1.8.0 or newer.'
+        return 1
+    fi
+
+    JOBS=$(choose_jobs)
+    mkdir -p "$ATL_PREFIX" "$ATL_SOURCE_ROOT"
+    _log "Building ATL for $(uname -m) with $JOBS parallel job(s)."
+    _log "Runtime prefix: $ATL_PREFIX"
+    _log "Build log: $BUILD_LOG"
+
+    WOLF="$ATL_SOURCE_ROOT/wolfssl"
+    BIONIC="$ATL_SOURCE_ROOT/bionic_translation"
+    ART="$ATL_SOURCE_ROOT/art_standalone"
+    ATL="$ATL_SOURCE_ROOT/android_translation_layer"
+
+    clone_or_update_wolfssl "$WOLF"
+    clone_or_update "$BIONIC_REPO" "$BIONIC"
+    clone_or_update "$ART_REPO" "$ART"
+    unpatch_atl_desktop_launcher "$ATL"
+    clone_or_update "$ATL_REPO" "$ATL"
+    patch_atl_desktop_launcher "$ATL"
+
+    export PKG_CONFIG_PATH="$ATL_PREFIX/lib/pkgconfig:$ATL_PREFIX/lib64/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export CPPFLAGS="-I$ATL_PREFIX/include${CPPFLAGS:+ $CPPFLAGS}"
+    export LDFLAGS="-L$ATL_PREFIX/lib -L$ATL_PREFIX/lib64${LDFLAGS:+ $LDFLAGS}"
+    export LD_LIBRARY_PATH="$ATL_PREFIX/lib:$ATL_PREFIX/lib64:$ATL_PREFIX/lib/art${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LIBRARY_PATH="$ATL_PREFIX/lib:$ATL_PREFIX/lib64${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export PATH="$ATL_PREFIX/bin:$PATH"
+
+    run_step_at 'Preparing wolfSSL build system' "$WOLF" autoreconf -i
+    run_step_at 'Configuring wolfSSL with JNI support' "$WOLF" ./configure \
+        "--prefix=$ATL_PREFIX" --enable-shared --disable-opensslall \
+        --disable-opensslextra --enable-aescbc-length-checks --enable-curve25519 \
+        --enable-ed25519 --enable-ed25519-stream --enable-oldtls \
+        --enable-base64encode --enable-tlsx --enable-scrypt --disable-examples \
+        --enable-crl --enable-jni --enable-sessioncerts
+    run_step_at "Building wolfSSL ($JOBS jobs)" "$WOLF" make "-j$JOBS"
+    run_step_at 'Installing wolfSSL to the private Alternix prefix' "$WOLF" make install
+
+    run_step 'Configuring bionic_translation' meson_setup \
+        "$BIONIC/builddir" "$BIONIC" --prefix="$ATL_PREFIX" --libdir=lib
+    run_step 'Building bionic_translation' meson compile -C "$BIONIC/builddir" -j "$JOBS"
+    run_step 'Installing bionic_translation' meson install -C "$BIONIC/builddir"
+
+    run_step "Building art_standalone ($JOBS jobs)" make -C "$ART" "-j$JOBS" \
+        "____PREFIX=$ATL_PREFIX" ____LIBDIR=lib
+    run_step 'Installing art_standalone and dx' make -C "$ART" \
+        "____PREFIX=$ATL_PREFIX" ____LIBDIR=lib install
+
+    run_step 'Configuring Android Translation Layer' meson_setup \
+        "$ATL/builddir" "$ATL" --prefix="$ATL_PREFIX" --libdir=lib \
+        --datadir=share -Ddownload_tool_deps=true
+    run_step "Building Android Translation Layer ($JOBS jobs)" \
+        meson compile -C "$ATL/builddir" -j "$JOBS"
+    run_step 'Installing Android Translation Layer' meson install -C "$ATL/builddir"
+
+    if [ ! -x "$ATL_PREFIX/bin/android-translation-layer" ]; then
+        _fail "Build completed but the executable was not installed at $ATL_PREFIX/bin/android-translation-layer"
+        return 1
+    fi
+    setup_atl_environment
+    if "$ATL_PREFIX/bin/android-translation-layer" --help >> "$BUILD_LOG" 2>&1; then
+        _log 'ATL executable responded to --help.'
+    else
+        _log 'WARNING: ATL --help returned a non-zero status. Review the build log before launching APKs.'
+        _tail_build_log
+    fi
+    write_build_metadata
+    _log 'ATL build and installation completed.'
+    _log 'APK application data will be stored under:'
+    _log "$ATL_DATA_DIR"
+    return 0
+}
+
+remove_runtime() {
+    if atl_bin=$(find_atl); then
+        case "$atl_bin" in
+            "$ATL_PREFIX"/*) ;;
+            *)
+                _fail "ATL is installed outside the Alternix-managed prefix ($atl_bin); leaving the system-managed installation untouched."
+                return 1
+                ;;
+        esac
+    fi
+    stop_atl_apps || return 1
+    _log 'Removing only the Alternix ATL runtime, source checkout and build files.'
+    rm -rf -- "$ATL_PREFIX" "$ATL_SOURCE_ROOT"
+    _log 'ATL runtime removed. Imported APKs and per-app data were preserved.'
+}
+
+launch_apk() {
+    apk=$1
+    shift
+    [ -f "$apk" ] || { _fail "APK file not found: $apk"; return 1; }
+    atl_bin=$(find_atl) || { _fail 'ATL is not installed. Use Settings > Emulation > Android apps > Build and install ATL.'; return 1; }
+    setup_atl_environment
+    switch_to_android_desktop
+    _log "Launching APK on the Android desktop: $apk"
+    exec "$atl_bin" "$apk" "$@" >> "$LOG" 2>&1
+}
+
+install_apk() {
+    apk=$1
+    [ -f "$apk" ] || { _fail "APK file not found: $apk"; return 1; }
+    atl_bin=$(find_atl) || { _fail 'ATL is not installed. Build and install the runtime first.'; return 1; }
+    setup_atl_environment
+    _log "Registering APK in the desktop applications menu: $apk"
+    exec "$atl_bin" --install "$apk"
+}
+
+list_apps() {
+    installed="$ATL_DATA_DIR/_installed_apks_"
+    if [ ! -d "$installed" ]; then
+        printf 'No APKs have been registered with ATL yet.\n'
         return 0
     fi
-    _log 'Opening Waydroid Android full UI'
-    waydroid show-full-ui >>"$LOG" 2>&1 </dev/null 9>&- &
-    ui_pid=$!
-    sleep 2
-    if ! kill -0 "$ui_pid" 2>/dev/null; then
-        wait "$ui_pid"
-        rc=$?
-        if [ "$rc" -ne 0 ]; then
-            _fail "Android UI exited with status $rc; see $LOG" || return 1
-        fi
+    find "$installed" -maxdepth 1 -type f -name '*.apk' -printf '%f\n' 2>/dev/null | sort
+}
+
+status() {
+    if atl_bin=$(find_atl); then
+        printf 'ATL runtime: installed\nExecutable: %s\n' "$atl_bin"
+    else
+        printf 'ATL runtime: not installed\n'
     fi
-    : >"$UI_MARKER"
-}
-
-ACTION="${1:---start}"
-case "$ACTION" in --start|--show|--stop|'') ;; *) _fail "Unknown action: $ACTION"; exit 2 ;; esac
-
-command -v waydroid >/dev/null 2>&1 || {
-    if [ "$ACTION" = '--stop' ]; then exit 0; fi
-    _fail 'Waydroid is not installed' || exit 1
-}
-
-_rt_setup || exit 1
-_lock || exit 1
-_dbus_setup || exit 1
-
-if [ "$ACTION" = '--stop' ]; then
-    _log 'Stopping Waydroid and nested Weston'
-    waydroid session stop >>"$LOG" 2>&1 || true
-    if _container_running || _container_frozen; then
-        _root waydroid container stop >>"$LOG" 2>&1 || {
-            _fail 'Could not stop the root container' || exit 1
-        }
+    if atl_running; then
+        printf 'ATL applications: running\n'
+    else
+        printf 'ATL applications: stopped\n'
     fi
-    # Do not trigger the Weston fallback when intentionally shutting down.
-    : >"$RT/alternix-waydroid-weston-stop"
-    # Only this user's compositor on our private socket is stopped.
-    pkill -u "$(id -u)" -f '[w]eston.*--socket=waydroid-0' >/dev/null 2>&1 || true
-    rm -f "$UI_MARKER"
-    if ! _weston_alive; then rm -f "$WSOCK" "$WSOCK.lock"; fi
-    exit 0
-fi
-
-[ -f /var/lib/waydroid/waydroid.cfg ] || {
-    _fail 'Android system is not initialized; download it in Settings > Emulation' || exit 1
+    count=0
+    if [ -d "$ATL_DATA_DIR/_installed_apks_" ]; then
+        count=$(find "$ATL_DATA_DIR/_installed_apks_" -maxdepth 1 -type f -name '*.apk' 2>/dev/null | wc -l | tr -d ' ')
+    fi
+    printf 'Registered APKs: %s\n' "$count"
+    printf 'App data: %s\n' "$ATL_DATA_DIR"
 }
 
-_wayland_setup || exit 1
+ACTION=${1:---start}
+case "$ACTION" in
+    --start|--show|'')
+        # Older Qtile startup hooks may still call this helper as a persistent
+        # Android session. ATL is per-APK, so there is no daemon or desktop to
+        # start; do not block or create a nested Weston compositor.
+        _log 'ATL is ready for per-APK launches; no Android container/session is started.'
+        exit 0
+        ;;
+    --launch)
+        [ "$#" -ge 2 ] || { _fail 'Usage: alternix-waydroid-session --launch <apk> [ATL arguments...]'; exit 2; }
+        shift
+        launch_apk "$@"
+        ;;
+    --install)
+        [ "$#" -eq 2 ] || { _fail 'Usage: alternix-waydroid-session --install <apk>'; exit 2; }
+        shift
+        install_apk "$1"
+        ;;
+    --exec)
+        [ "$#" -ge 2 ] || { _fail 'Usage: alternix-waydroid-session --exec [ATL arguments...]'; exit 2; }
+        shift
+        atl_bin=$(find_atl) || { _fail 'ATL runtime is not installed'; exit 1; }
+        setup_atl_environment || exit 1
+        switch_to_android_desktop || exit 1
+        exec "$atl_bin" "$@" >> "$LOG" 2>&1
+        ;;
+    --stop)
+        stop_atl_apps
+        ;;
+    --status)
+        status
+        ;;
+    --list)
+        list_apps
+        ;;
+    --install-runtime)
+        install_runtime
+        ;;
+    --update-runtime)
+        install_runtime
+        ;;
+    --version)
+        atl_version
+        ;;
+    --remove-runtime)
+        remove_runtime
+        ;;
+    --help|-h)
+        cat <<'HELP'
+Alternix Android Translation Layer helper
 
-if _container_frozen; then
-    _log 'Unfreezing Android left suspended by an older Qtile configuration'
-    _root waydroid container unfreeze >>"$LOG" 2>&1 || {
-        _fail 'Could not unfreeze Waydroid' || exit 1
-    }
-fi
-
-_start_container || exit 1
-if [ "${RESTART_SESSION:-0}" -eq 1 ] && _session_running; then
-    # A recreated Weston owns a NEW socket. The old Android user session may
-    # still say RUNNING but be attached to the dead compositor.
-    _log 'Rebinding the Android user session to the recreated Weston'
-    waydroid session stop >>"$LOG" 2>&1 || {
-        _fail 'Could not stop the stale Android user session' || exit 1
-    }
-fi
-_start_session || exit 1
-_show_ui || exit 1
-_log 'Android desktop ready'
-exit 0
+  --start / --show       compatibility no-op; apps are launched individually
+  --launch <apk> [args]  launch an APK in its own Linux window
+  --install <apk>        register APK in the Linux applications menu
+  --exec [ATL arguments] run a menu-installed APK through Alternix
+  --stop                 close this user's running ATL applications
+  --status               show runtime and app status
+  --list                 list imported APKs
+  --install-runtime      build and install ATL from upstream source
+  --update-runtime       update upstream source and rebuild ATL
+  --version              show installed build and upstream commit versions
+  --remove-runtime       remove runtime/source; preserve APK data
+HELP
+        ;;
+    *)
+        _fail "Unknown action: $ACTION (use --help for usage)"
+        exit 2
+        ;;
+esac
