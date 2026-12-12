@@ -214,6 +214,7 @@ write_build_metadata() {
         printf 'atl_commit=%s\n' "$(git -C "$ATL_SOURCE_ROOT/android_translation_layer" rev-parse --short HEAD 2>/dev/null || echo unknown)"
         printf 'bionic_commit=%s\n' "$(git -C "$ATL_SOURCE_ROOT/bionic_translation" rev-parse --short HEAD 2>/dev/null || echo unknown)"
         printf 'art_commit=%s\n' "$(git -C "$ATL_SOURCE_ROOT/art_standalone" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        printf 'art_fake_log_format_patch=%s\n' "applied"
         printf 'wolfssl_tag=%s\n' "$WOLFSSL_TAG"
     } > "$tmp_info"
     mv -f "$tmp_info" "$ATL_BUILD_INFO"
@@ -235,6 +236,7 @@ atl_version() {
                 atl_commit) printf '  ATL upstream commit: %s\n' "$value" ;;
                 bionic_commit) printf '  bionic_translation commit: %s\n' "$value" ;;
                 art_commit) printf '  art_standalone commit: %s\n' "$value" ;;
+                art_fake_log_format_patch) printf '  ART fake-log format fix: %s\n' "$value" ;;
                 wolfssl_tag) printf '  wolfSSL release: %s\n' "$value" ;;
             esac
         done < "$ATL_BUILD_INFO"
@@ -404,6 +406,87 @@ PYCODE
     fi
 }
 
+
+# The current art_standalone checkout contains a broken FORMAT_THREAD printf:
+# "%%s%c..." prints a literal %s, so the first variadic argument (format_color)
+# is consumed by %c. GCC/Clang correctly reject the resulting type mismatch.
+# Undo our exact one-line local patch before git pull, then reapply it to the
+# fetched source. This keeps --update-runtime compatible with git pull --ff-only.
+unpatch_art_fake_log_format() {
+    source="$1/system/core/liblog/fake_log_device.c"
+    [ -s "$source" ] || return 0
+    if python3 - "$source" <<'PYCODE'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+source = path.read_text()
+broken = '"%%s%c(%5d:%5d) "'
+fixed = '"%s%c(%5d:%5d) "'
+count_broken = source.count(broken)
+count_fixed = source.count(fixed)
+if count_broken == 0 and count_fixed == 1:
+    path.write_text(source.replace(fixed, broken, 1))
+    print("Reversed Alternix ART fake-log compatibility patch before update")
+elif count_broken == 1 and count_fixed == 0:
+    print("ART fake-log source is already clean for upstream update")
+elif count_broken == 0 and count_fixed == 0:
+    print("ART fake-log format has changed upstream; no local patch to reverse")
+else:
+    raise SystemExit(
+        "Unexpected fake_log_device.c format string state "
+        f"(broken={count_broken}, fixed={count_fixed}); refusing an unsafe edit."
+    )
+PYCODE
+    then
+        _log 'Prepared art_standalone fake log source for upstream update.'
+        return 0
+    else
+        _fail 'Could not safely reverse the art_standalone fake log patch before updating.'
+        return 1
+    fi
+}
+
+# Fix only that exact upstream defect, idempotently, before compiling ART.
+patch_art_fake_log_format() {
+    source="$1/system/core/liblog/fake_log_device.c"
+    [ -s "$source" ] || {
+        _fail "Could not find ART fake log source: $source"
+        return 1
+    }
+    if python3 - "$source" <<'PYCODE'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+source = path.read_text()
+broken = '"%%s%c(%5d:%5d) "'
+fixed = '"%s%c(%5d:%5d) "'
+count_broken = source.count(broken)
+count_fixed = source.count(fixed)
+if count_broken == 1 and count_fixed == 0:
+    source = source.replace(broken, fixed, 1)
+    path.write_text(source)
+    print("Patched FORMAT_THREAD log prefix: removed the extra format escape")
+elif count_broken == 0 and count_fixed == 1:
+    print("FORMAT_THREAD log prefix already patched")
+elif count_broken == 0 and count_fixed == 0:
+    print("No legacy FORMAT_THREAD log format defect found in this upstream revision")
+else:
+    raise SystemExit(
+        "Unexpected fake_log_device.c format string state "
+        f"(broken={count_broken}, fixed={count_fixed}); refusing an unsafe edit."
+    )
+PYCODE
+    then
+        _log 'Verified art_standalone fake_log_device.c format-string compatibility fix.'
+        return 0
+    else
+        _fail 'Could not safely patch the art_standalone fake log format string.'
+        return 1
+    fi
+}
+
 choose_jobs() {
     # Keep compiler memory use modest on CM4-class systems.  ART is particularly
     # large; more parallelism is not always faster on small SBCs.
@@ -480,7 +563,11 @@ install_runtime() {
 
     clone_or_update_wolfssl "$WOLF"
     clone_or_update "$BIONIC_REPO" "$BIONIC"
+    if [ -d "$ART/.git" ]; then
+        unpatch_art_fake_log_format "$ART"
+    fi
     clone_or_update "$ART_REPO" "$ART"
+    patch_art_fake_log_format "$ART"
     unpatch_atl_desktop_launcher "$ATL"
     clone_or_update "$ATL_REPO" "$ATL"
     patch_atl_desktop_launcher "$ATL"
