@@ -935,6 +935,12 @@ public:
     // than stretching it over the full screen height. StatusPanel is a child
     // of this root, so its y/height are root-local; convert y to screen space
     // while keeping the handle flush with the active screen's right edge.
+    // The activation edge is a separate always-on-top window. It must not
+    // remain over the notification panel while the panel is open, otherwise
+    // its transparent 25px strip intercepts clicks on controls near the
+    // panel's right edge (including every notification's red X button).
+    bool panelVisible() const { return m_panelVisible; }
+
     QRect activationHandleGeometry(const QRect &screen) const {
         const int width = qMin(25, screen.width());
         const int top = m_panel ? m_panel->y() : int(screen.height() * 0.15);
@@ -1158,15 +1164,20 @@ public:
         show();
         raise();
 
-        // Match the known-working legacy implementation: keep the edge
-        // handle raised continuously. Qtile/X11 can restack transparent
-        // override-redirect windows even while the overlay is hidden.
+        // Keep the activation edge above the desktop only while the panel is
+        // closed. It is a separate top-level window and otherwise sits over
+        // the panel's rightmost pixels, stealing mouse/touch input from the
+        // close buttons. Hide it as soon as the pop-out opens; restore it when
+        // the pop-out closes.
         m_raiseTimer = new QTimer(this);
-        m_raiseTimer->setInterval(200);
+        m_raiseTimer->setInterval(20);
         connect(m_raiseTimer, &QTimer::timeout, this, [this]() {
-            // The panel height can change as notifications arrive or disappear.
-            // Follow its current geometry, then keep the handle topmost.
             syncScreenGeometry(alternixActiveScreenGeometry());
+            if (m_overlay && m_overlay->panelVisible()) {
+                if (isVisible()) hide();
+                return;
+            }
+            if (!isVisible()) show();
             raise();
         });
         m_raiseTimer->start();
