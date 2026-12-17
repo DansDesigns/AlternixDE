@@ -2336,19 +2336,60 @@ ALT_SYSTEM_FLATPAKS=(
     io.github.leolost2605.emergency-alerts
 )
 for alt_flatpak in "${ALT_SYSTEM_FLATPAKS[@]}"; do
-    echo "[Flatpak] Installing/updating system application: $alt_flatpak"
-    if ! sudo flatpak install --system --or-update -y flathub "$alt_flatpak"; then
-        echo "ERROR: Failed to install/update system Flatpak: $alt_flatpak" >&2
-        exit 1
+    echo "[Flatpak] Reconciling system application: $alt_flatpak"
+
+    # Do not run `flatpak install` against an app already present in this
+    # installation. Update installed refs explicitly; install only when absent.
+    if sudo flatpak info --system "$alt_flatpak" >/dev/null 2>&1; then
+        if ! sudo flatpak update --system --noninteractive -y "$alt_flatpak"; then
+            echo "ERROR: Failed to update system Flatpak: $alt_flatpak" >&2
+            exit 1
+        fi
+    else
+        if ! sudo flatpak install --system --noninteractive -y flathub "$alt_flatpak"; then
+            echo "ERROR: Failed to install system Flatpak: $alt_flatpak" >&2
+            exit 1
+        fi
     fi
 done
 
 # APK Starter is distributed as a flatpakref rather than a Flathub app ID.
-# --or-update makes this safe on systems where APK Starter is already installed.
-if ! sudo flatpak install --system --or-update -y \
-        https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref; then
-    echo "ERROR: Failed to install/update system-wide APK Starter." >&2
-    exit 1
+# A flatpakref is an install request, not an update request: applying it to an
+# already-installed ref can produce "branch stable is already installed".
+# Detect and update the installed ref in its existing installation instead.
+ALT_APK_STARTER_ID="io.github.Jimbambuli.ApkStarter"
+ALT_APK_STARTER_REF="https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref"
+ALT_APK_STARTER_FOUND=0
+
+if sudo flatpak info --system "$ALT_APK_STARTER_ID" >/dev/null 2>&1; then
+    ALT_APK_STARTER_FOUND=1
+    echo "[Flatpak] APK Starter is already installed system-wide; updating it..."
+    if ! sudo flatpak update --system --noninteractive -y "$ALT_APK_STARTER_ID"; then
+        echo "ERROR: Failed to update system-wide APK Starter." >&2
+        exit 1
+    fi
+fi
+
+# Also support older installations where APK Starter was installed only for
+# the desktop account. Keep that installation in its original user scope.
+if [ -n "${ALT_TIME_USER:-}" ] && [ "$ALT_TIME_USER" != root ] && \
+   sudo -u "$ALT_TIME_USER" flatpak info --user "$ALT_APK_STARTER_ID" >/dev/null 2>&1; then
+    ALT_APK_STARTER_FOUND=1
+    echo "[Flatpak] APK Starter is already installed for $ALT_TIME_USER; updating that installation..."
+    if ! sudo -u "$ALT_TIME_USER" flatpak update --user --noninteractive -y "$ALT_APK_STARTER_ID"; then
+        echo "ERROR: Failed to update APK Starter for user $ALT_TIME_USER." >&2
+        exit 1
+    fi
+fi
+
+# Only use the flatpakref for a genuinely new installation. Never feed it to
+# `flatpak install` when this app is already present in either known scope.
+if [ "$ALT_APK_STARTER_FOUND" -eq 0 ]; then
+    echo "[Flatpak] APK Starter is not installed; installing it system-wide..."
+    if ! sudo flatpak install --system --noninteractive -y "$ALT_APK_STARTER_REF"; then
+        echo "ERROR: Failed to install system-wide APK Starter." >&2
+        exit 1
+    fi
 fi
 
 echo "[Flatpak] System-wide applications reconciled successfully."
