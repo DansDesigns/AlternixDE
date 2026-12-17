@@ -652,7 +652,13 @@ void StatusPanel::removeNotification(const QString &path) {
     // The check in the action handler is repeated here so even a queued
     // click cannot dismiss notifications after the screen becomes locked.
     if (m_readOnly || statusSessionLocked()) return;
-    QFile::remove(path);
+    if (!QFile::remove(path) && QFileInfo::exists(path)) {
+        qWarning() << "osm-status: could not dismiss notification:" << path;
+        return;
+    }
+
+    // Force a disk rescan even if filesystem metadata matches the old snapshot.
+    m_snapshotReady = false;
     refreshNotifications();
 }
 
@@ -717,15 +723,28 @@ NotificationCard::NotificationCard(
     );
 
     m_closeButton = close;
+    close->setFocusPolicy(Qt::NoFocus);
+    // Keep close-button mouse events local to this control rather than
+    // allowing them to bubble to the full-screen overlay parent.
+    close->setAttribute(Qt::WA_NoMousePropagation, true);
 
-    // build layout
+    // Build layout.
     h->addWidget(timeLbl);
-    h->addWidget(textBox, 1);   // expands to fit text
+    h->addWidget(textBox, 1);
     h->addWidget(close);
 
-    connect(close, &QPushButton::clicked, [this]() {
-        if (m_panel && !m_panel->readOnly() && !statusSessionLocked())
-            m_panel->removeNotification(m_info.path);
+    // Defer rebuilding the notification list until the button's clicked
+    // event has completed. The refresh destroys/recreates card widgets.
+    connect(close, &QPushButton::clicked, close, [this]() {
+        if (!m_panel || m_panel->readOnly() || statusSessionLocked())
+            return;
+
+        QPointer<StatusPanel> panel(m_panel);
+        const QString notificationPath = m_info.path;
+        QTimer::singleShot(0, panel, [panel, notificationPath]() {
+            if (panel)
+                panel->removeNotification(notificationPath);
+        });
     });
 }
 
