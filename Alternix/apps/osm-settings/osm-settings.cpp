@@ -220,10 +220,13 @@ public:
         // The page is created through the same plugin factory used by the
         // normal Display card.
         if (initialPage.compare("display", Qt::CaseInsensitive) == 0 ||
-            initialPage.compare("visor", Qt::CaseInsensitive) == 0) {
-            const bool visorPage = initialPage.compare("visor", Qt::CaseInsensitive) == 0;
-            QWidget *page = loadPage(visorPage ? "visor" : "display",
-                                     visorPage ? "Visor" : "Display");
+            initialPage.compare("visor", Qt::CaseInsensitive) == 0 ||
+            initialPage.compare("bootloader", Qt::CaseInsensitive) == 0) {
+            const bool bootloaderPage =
+                initialPage.compare("visor", Qt::CaseInsensitive) == 0 ||
+                initialPage.compare("bootloader", Qt::CaseInsensitive) == 0;
+            QWidget *page = loadPage(bootloaderPage ? "visor" : "display",
+                                     bootloaderPage ? "Bootloader" : "Display");
             stack->addWidget(page);
             stack->setCurrentIndex(1);
         }
@@ -358,7 +361,7 @@ private:
             {"🕒", "Date & Time", "Clock, Time Zones, Synchronisation", "date-time"},
             {"🖥️", "Display", "Brightness, Sleep, Screen Info", "display"},
             {"🎨", "UI", "Font Size, Wallpaper", "ui"},
-            {"🧭", "Visor", "UEFI Boot Menu Appearance", "visor"},
+            {"🧭", "Bootloader", "Boot menu & firmware settings", "visor"},
             {"🔊", "Sounds", "Output, Volume Levels", "sound"},
             {"🔋", "Battery", "Battery Level & Charging", "battery"},
             {"💾", "Storage", "Space, Usage & Cleanup", "storage"},
