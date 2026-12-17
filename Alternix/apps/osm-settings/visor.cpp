@@ -39,7 +39,10 @@
 #include <QGuiApplication>
 #include <QFont>
 #include <QSizePolicy>
+#include <QSysInfo>
+#include <QJsonArray>
 #include <algorithm>
+#include <functional>
 
 namespace {
 
@@ -104,7 +107,7 @@ static QMap<QString, QString> readTopLevelConfig(const QString &configPath)
     return result;
 }
 
-static QString detectVisorEsp()
+static QString mountedEspWithVisor()
 {
     QProcess findmnt;
     findmnt.start("findmnt", {"-rn", "-o", "TARGET,FSTYPE"});
@@ -115,16 +118,98 @@ static QString detectVisorEsp()
                                   .split('\n', Qt::SkipEmptyParts);
     for (const QString &line : lines) {
         const QStringList fields = line.trimmed().split(QRegularExpression("\\s+"));
-        if (fields.size() < 2 || fields.last() != "vfat") continue;
+        if (fields.size() < 2 || fields.last().compare("vfat", Qt::CaseInsensitive) != 0)
+            continue;
         const QString mount = fields.first();
-        const QString visorDir = mount + "/EFI/visor";
-        if (QFileInfo(visorDir + "/boot.conf").isFile()) return mount;
+        if (QFileInfo(mount + "/EFI/visor/boot.conf").isFile()) return mount;
     }
-
     const QStringList candidates = {"/boot/efi", "/efi", "/boot"};
     for (const QString &mount : candidates)
         if (QFileInfo(mount + "/EFI/visor/boot.conf").isFile()) return mount;
     return {};
+}
+
+static QString detectVisorEsp()
+{
+    QString mounted = mountedEspWithVisor();
+    if (!mounted.isEmpty()) return mounted;
+
+    // Find actual GPT EFI System Partitions rather than guessing that any FAT
+    // volume is the ESP. lsblk JSON keeps mount paths and device names intact.
+    QProcess lsblk;
+    lsblk.start("lsblk", {"-J", "-p", "-o", "NAME,FSTYPE,PARTTYPE,MOUNTPOINT"});
+    if (!lsblk.waitForFinished(4000) || lsblk.exitCode() != 0) return {};
+
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(lsblk.readAllStandardOutput(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return {};
+
+    QStringList candidates;
+    std::function<void(const QJsonArray&)> walk = [&](const QJsonArray &devices) {
+        for (const QJsonValue &value : devices) {
+            if (!value.isObject()) continue;
+            const QJsonObject item = value.toObject();
+            const QString fs = item.value("fstype").toString();
+            const QString type = item.value("parttype").toString().toLower();
+            const QString name = item.value("name").toString();
+            const QString mount = item.value("mountpoint").toString();
+            const bool espType = type == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+            if (espType && fs.compare("vfat", Qt::CaseInsensitive) == 0 && !name.isEmpty()) {
+                if (!mount.isEmpty()) {
+                    if (QFileInfo(mount + "/EFI/visor/boot.conf").isFile())
+                        candidates.prepend(mount);
+                } else {
+                    candidates.append(name);
+                }
+            }
+            const QJsonValue children = item.value("children");
+            if (children.isArray()) walk(children.toArray());
+        }
+    };
+    walk(doc.object().value("blockdevices").toArray());
+
+    for (const QString &candidate : candidates) {
+        if (QFileInfo(candidate + "/EFI/visor/boot.conf").isFile())
+            return candidate;
+        if (candidate.startsWith('/')) {
+            // Already-mounted candidate paths are handled above; mount through
+            // udisks so desktop PolicyKit permissions and mount ownership apply.
+            QProcess mount;
+            mount.start("udisksctl", {"mount", "-b", candidate});
+            if (!mount.waitForStarted(1500) || !mount.waitForFinished(8000) ||
+                mount.exitStatus() != QProcess::NormalExit || mount.exitCode() != 0)
+                continue;
+            const QString output = QString::fromLocal8Bit(mount.readAllStandardOutput());
+            const auto match = QRegularExpression(R"( at (/.+?)\.?$)").match(output.trimmed());
+            if (match.hasMatch()) {
+                const QString point = match.captured(1);
+                if (QFileInfo(point + "/EFI/visor/boot.conf").isFile()) return point;
+            }
+            // Some udisks versions omit the final full stop or mount path.
+            mounted = mountedEspWithVisor();
+            if (!mounted.isEmpty()) return mounted;
+        }
+    }
+    return {};
+}
+
+static bool isSbcHardware()
+{
+    const QString arch = QSysInfo::currentCpuArchitecture().toLower();
+    if (arch.contains("arm") || arch.contains("aarch64")) return true;
+    QFile model("/proc/device-tree/model");
+    return model.exists();
+}
+
+static QString sbcModel()
+{
+    QFile model("/proc/device-tree/model");
+    if (model.open(QIODevice::ReadOnly)) {
+        QString value = QString::fromUtf8(model.readAll()).trimmed();
+        value.remove(QChar::Null);
+        if (!value.isEmpty()) return value;
+    }
+    return QSysInfo::prettyProductName() + " (" + QSysInfo::currentCpuArchitecture() + ")";
 }
 
 static QStringList imageFilters()
@@ -389,7 +474,7 @@ public:
         root->setContentsMargins(28, 24, 28, 24);
         root->setSpacing(16);
 
-        QLabel *title = new QLabel("Visor UEFI Boot Menu");
+        QLabel *title = new QLabel("Bootloader — x86 UEFI");
         title->setAlignment(Qt::AlignCenter);
         title->setStyleSheet("font-size:38px; font-weight:bold; color:white;");
         root->addWidget(title);
@@ -515,7 +600,7 @@ private:
         m_bgName->setStyleSheet("font-size:17px; color:#cccccc;");
         layout->addWidget(m_bgPreview);
         layout->addWidget(m_bgName);
-        QLabel *imageNote = new QLabel("Selected images are converted to PNG and copied to the EFI partition for Visor.");
+        QLabel *imageNote = new QLabel("Selected images are converted to PNG and copied to the EFI partition for the Bootloader.");
         imageNote->setWordWrap(true);
         imageNote->setStyleSheet("font-size:16px; color:#bbbbbb;");
         layout->addWidget(imageNote);
@@ -558,7 +643,7 @@ private:
         browse->setMinimumHeight(52);
         connect(browse, &QPushButton::clicked, this, [this]() {
             const QString file = QFileDialog::getOpenFileName(
-                this, "Select Visor Background", m_wallpaperDir.isEmpty()
+                this, "Select Bootloader Background", m_wallpaperDir.isEmpty()
                     ? QDir::homePath() : m_wallpaperDir,
                 "Images (*.png *.jpg *.jpeg *.bmp *.webp)");
             if (file.isEmpty()) return;
@@ -604,10 +689,10 @@ private:
 
         connect(browse, &QPushButton::clicked, this, [this]() {
             const QString dir = QFileDialog::getExistingDirectory(
-                this, "Select Visor Icon Pack", QDir::homePath() + "/Pictures");
+                this, "Select Bootloader Icon Pack", QDir::homePath() + "/Pictures");
             if (dir.isEmpty()) return;
             if (!QFileInfo(dir + "/linux.png").isFile()) {
-                QMessageBox::warning(this, "Visor Icon Pack",
+                QMessageBox::warning(this, "Bootloader Icon Pack",
                     "The selected folder must contain linux.png.");
                 return;
             }
@@ -696,7 +781,7 @@ private:
         custom->setMinimumHeight(50);
         connect(custom, &QPushButton::clicked, this, [this]() {
             const QColor chosen = QColorDialog::getColor(QColor(m_textColour), this,
-                                                          "Visor Font Colour");
+                                                          "Bootloader Font Colour");
             if (!chosen.isValid()) return;
             m_textColour = chosen.name(QColor::HexRgb);
             updateColourSwatches();
@@ -717,7 +802,7 @@ private:
         m_powerPosition->addItem("Top Right", "topright");
         m_powerPosition->addItem("Top Left", "topleft");
         layout->addWidget(m_powerPosition);
-        QLabel *note = new QLabel("Visor stacks the three power actions together in the selected corner.");
+        QLabel *note = new QLabel("The Bootloader stacks the three power actions together in the selected corner.");
         note->setWordWrap(true);
         note->setStyleSheet("font-size:16px; color:#bbbbbb;");
         layout->addWidget(note);
@@ -730,7 +815,7 @@ private:
     {
         m_esp = detectVisorEsp();
         if (m_esp.isEmpty()) {
-            m_status->setText("Visor was not found on a mounted EFI System Partition. Mount the ESP and reopen this page.");
+            m_status->setText("No Alternix Bootloader configuration was found on an EFI System Partition. The page checked mounted partitions and attempted to mount detected GPT EFI System Partitions. Check that the EFI partition contains EFI/visor/boot.conf and that udisksctl is available.");
             m_apply->setEnabled(false);
             return;
         }
@@ -741,7 +826,7 @@ private:
             m_backgroundPath = bg;
             m_bgName->setText(QFileInfo(bg).fileName());
         } else {
-            m_bgName->setText("No configured image — Visor will use its plain background.");
+            m_bgName->setText("No configured image — the Bootloader will use its plain background.");
         }
         const int savedTitle = m_settings->value("Visor/TitleSize", 72).toInt();
         const int savedName = m_settings->value("Visor/NameSize", 28).toInt();
@@ -755,7 +840,7 @@ private:
         const int posIndex = m_powerPosition->findData(pos);
         if (posIndex >= 0) m_powerPosition->setCurrentIndex(posIndex);
         m_powerPos = m_powerPosition->currentData().toString();
-        m_status->setText("Visor detected on " + m_esp + ". Changes are written to EFI/visor/boot.conf and take effect on the next boot.");
+        m_status->setText("Bootloader detected on " + m_esp + ". Changes are written to the existing EFI/visor/boot.conf configuration and take effect on the next boot.");
         updateBackgroundPreview();
         updateColourSwatches();
     }
@@ -814,7 +899,7 @@ private:
         if (!m_iconPack) return;
         m_iconPack->blockSignals(true);
         m_iconPack->clear();
-        m_iconPack->addItem("Visor Default", QString());
+        m_iconPack->addItem("Bootloader Default", QString());
         QString currentPack;
         if (!m_esp.isEmpty()) {
             const QString iconsRoot = m_esp + "/EFI/visor/icons";
@@ -861,7 +946,7 @@ private:
         QImageReader reader(path);
         reader.setAutoTransform(true);
         if (reader.canRead() == false) {
-            QMessageBox::warning(this, "Visor Background", "The selected image cannot be opened.");
+            QMessageBox::warning(this, "Bootloader Background", "The selected image cannot be opened.");
             return;
         }
         m_backgroundPath = path;
@@ -876,7 +961,7 @@ private:
         if (m_clearBackground || m_backgroundPath.isEmpty()) {
             m_bgPreview->setPixmap(QPixmap());
             m_bgPreview->setText("Solid background");
-            if (m_clearBackground) m_bgName->setText("Visor background will be cleared.");
+            if (m_clearBackground) m_bgName->setText("Bootloader background will be cleared.");
             return;
         }
         QImage thumb = loadThumb(m_backgroundPath, QSize(360, 140));
@@ -913,13 +998,13 @@ private:
     {
         m_esp = detectVisorEsp();
         if (m_esp.isEmpty() || !QFileInfo(m_esp + "/EFI/visor/boot.conf").isFile()) {
-            QMessageBox::warning(this, "Visor Settings",
+            QMessageBox::warning(this, "Bootloader Settings",
                 "Could not find a mounted EFI System Partition containing EFI/visor/boot.conf.");
             return;
         }
         const QString packSource = m_iconPack->currentData().toString();
         if (!packSource.isEmpty() && !QFileInfo(packSource + "/linux.png").isFile()) {
-            QMessageBox::warning(this, "Visor Icon Pack", "The selected icon pack no longer contains linux.png.");
+            QMessageBox::warning(this, "Bootloader Icon Pack", "The selected icon pack no longer contains linux.png.");
             return;
         }
 
@@ -929,20 +1014,20 @@ private:
             reader.setAutoTransform(true);
             const QImage image = reader.read();
             if (image.isNull()) {
-                QMessageBox::warning(this, "Visor Background", "The selected image could not be decoded.");
+                QMessageBox::warning(this, "Bootloader Background", "The selected image could not be decoded.");
                 return;
             }
             QTemporaryFile temp(QDir::tempPath() + "/alternix-visor-bg-XXXXXX.png");
             temp.setAutoRemove(false);
             if (!temp.open()) {
-                QMessageBox::warning(this, "Visor Background", "Could not create a temporary PNG.");
+                QMessageBox::warning(this, "Bootloader Background", "Could not create a temporary PNG.");
                 return;
             }
             backgroundTemp = temp.fileName();
             temp.close();
             if (!image.save(backgroundTemp, "PNG")) {
                 QFile::remove(backgroundTemp);
-                QMessageBox::warning(this, "Visor Background", "Could not convert the selected image to PNG.");
+                QMessageBox::warning(this, "Bootloader Background", "Could not convert the selected image to PNG.");
                 return;
             }
         }
@@ -964,7 +1049,7 @@ private:
         jsonFile.setAutoRemove(false);
         if (!jsonFile.open()) {
             QFile::remove(backgroundTemp);
-            QMessageBox::warning(this, "Visor Settings", "Could not create settings staging file.");
+            QMessageBox::warning(this, "Bootloader Settings", "Could not create settings staging file.");
             return;
         }
         jsonFile.write(QJsonDocument(payload).toJson(QJsonDocument::Compact));
@@ -1152,7 +1237,7 @@ except Exception:
     except OSError: pass
     raise
 os.sync()
-print('Visor appearance settings saved.')
+print('Bootloader appearance settings saved.')
 )PY");
 
         QProcess process;
@@ -1162,8 +1247,8 @@ print('Visor appearance settings saved.')
             const QString error = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
             QFile::remove(jsonPath);
             QFile::remove(backgroundTemp);
-            QMessageBox::warning(this, "Visor Settings",
-                error.isEmpty() ? "Could not update Visor. Check that pkexec and a PolicyKit authentication agent are available."
+            QMessageBox::warning(this, "Bootloader Settings",
+                error.isEmpty() ? "Could not update the Bootloader. Check that pkexec and a PolicyKit authentication agent are available."
                                 : error);
             return;
         }
@@ -1196,7 +1281,7 @@ print('Visor appearance settings saved.')
         if (!QFileInfo(linuxIcon).isFile()) linuxIcon = m_esp + "/EFI/visor/icons/linux.png";
         if (!QFileInfo(recoveryIcon).isFile()) recoveryIcon = linuxIcon;
 
-        m_status->setText("Visor settings saved. The full-screen preview will close automatically after five seconds.");
+        m_status->setText("Bootloader settings saved. The full-screen preview will close automatically after five seconds.");
         auto *preview = new VisorPreview(previewBackground, linuxIcon, recoveryIcon,
                                          m_textColour, m_titleSize->value(),
                                          m_nameSize->value(),
@@ -1208,9 +1293,80 @@ print('Visor appearance settings saved.')
     }
 };
 
+class SbcBootloaderPage final : public QWidget
+{
+public:
+    explicit SbcBootloaderPage(QStackedWidget *stack, QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        setStyleSheet(QString("background:%1; color:white; font-family:Sans;").arg(BG));
+        auto *root = new QVBoxLayout(this);
+        root->setContentsMargins(28, 24, 28, 24);
+        root->setSpacing(18);
+
+        auto *title = new QLabel("Bootloader — SBC");
+        title->setAlignment(Qt::AlignCenter);
+        title->setStyleSheet("font-size:38px; font-weight:bold; color:white;");
+        root->addWidget(title);
+
+        auto *info = new QFrame;
+        info->setStyleSheet(QString("background:%1; border-radius:24px;").arg(CARD));
+        auto *layout = new QVBoxLayout(info);
+        layout->setContentsMargins(22, 20, 22, 20);
+        layout->setSpacing(12);
+
+        auto addLine = [layout](const QString &heading, const QString &value) {
+            auto *label = new QLabel("<b>" + heading.toHtmlEscaped() +
+                                     "</b><br>" + value.toHtmlEscaped());
+            label->setWordWrap(true);
+            label->setTextFormat(Qt::RichText);
+            label->setStyleSheet("font-size:19px; color:#dddddd;");
+            layout->addWidget(label);
+        };
+
+        addLine("Detected board", sbcModel());
+        addLine("CPU architecture", QSysInfo::currentCpuArchitecture());
+        addLine("Boot firmware", "This device uses its board firmware rather than the x86 UEFI Bootloader interface.");
+
+        QFile config("/boot/firmware/config.txt");
+        if (!config.exists()) config.setFileName("/boot/config.txt");
+        addLine("Boot configuration",
+                config.exists() ? config.fileName() :
+                "No Raspberry Pi config.txt was found at /boot/firmware/config.txt or /boot/config.txt.");
+
+        QProcess eeprom;
+        eeprom.start("which", {"rpi-eeprom-config"});
+        const bool hasEepromTool = eeprom.waitForFinished(1500) && eeprom.exitCode() == 0;
+        addLine("Raspberry Pi EEPROM utility",
+                hasEepromTool ? "rpi-eeprom-config is installed." :
+                                "rpi-eeprom-config is not installed on this system.");
+
+        auto *note = new QLabel(
+            "SBC boot firmware is not interchangeable with a PC's UEFI ESP. "
+            "For Raspberry Pi CM4-class boards, boot order and EEPROM settings are "
+            "managed by Raspberry Pi EEPROM configuration; this page keeps those "
+            "settings separate from the x86_64 appearance editor so PC-only EFI "
+            "options are never shown on an SBC.");
+        note->setWordWrap(true);
+        note->setStyleSheet("font-size:18px; color:#bbbbbb; background:#3a3a3a;"
+                            " border-radius:18px; padding:16px;");
+        root->addWidget(note);
+        root->addWidget(info, 1);
+
+        auto *back = new QPushButton("❮");
+        back->setStyleSheet(buttonStyle());
+        back->setFixedSize(120, 58);
+        QObject::connect(back, &QPushButton::clicked, this, [stack]() {
+            if (stack) stack->setCurrentIndex(0);
+        });
+        root->addWidget(back, 0, Qt::AlignLeft);
+    }
+};
+
 } // namespace
 
 extern "C" QWidget *make_page(QStackedWidget *stack)
 {
-    return new VisorSettingsPage(stack);
+    return isSbcHardware() ? static_cast<QWidget*>(new SbcBootloaderPage(stack))
+                           : static_cast<QWidget*>(new VisorSettingsPage(stack));
 }
