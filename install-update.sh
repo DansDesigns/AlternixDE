@@ -2305,6 +2305,53 @@ if [ "$(readlink -f /usr/bin/x-terminal-emulator)" != "$(readlink -f "$ALTERNIX_
 fi
 echo "[Terminal] xterm/uxterm removed; x-terminal-emulator -> $ALTERNIX_ALACRITTY"
 
+# ────────────────────────────────────────────────
+# Reconcile Flatpak applications to the system installation.
+# Fresh installs use system-wide Flatpaks so applications are available to
+# every account (including the live user). Explicit --system flags avoid
+# ambiguity when an older machine also has a per-user Flathub remote.
+# Existing user remotes/apps are deliberately left untouched; this migration
+# installs/updates the supported base set system-wide without deleting data.
+# ────────────────────────────────────────────────
+echo "[Flatpak] Ensuring system-wide Flatpak support..."
+if ! command -v flatpak >/dev/null 2>&1; then
+    if ! sudo apt-get install -y flatpak; then
+        echo "ERROR: Flatpak is unavailable and could not be installed." >&2
+        exit 1
+    fi
+fi
+
+if ! sudo flatpak remote-add --system --if-not-exists \
+        flathub https://flathub.org/repo/flathub.flatpakrepo; then
+    echo "ERROR: Could not configure the system-wide Flathub remote." >&2
+    exit 1
+fi
+
+ALT_SYSTEM_FLATPAKS=(
+    com.github.joseexposito.touche
+    org.kde.kweather
+    org.kde.qrca
+    com.freerdp.FreeRDP
+    com.github.tchx84.Flatseal
+    io.github.leolost2605.emergency-alerts
+)
+for alt_flatpak in "${ALT_SYSTEM_FLATPAKS[@]}"; do
+    echo "[Flatpak] Installing/updating system application: $alt_flatpak"
+    if ! sudo flatpak install --system -y flathub "$alt_flatpak"; then
+        echo "ERROR: Failed to install/update system Flatpak: $alt_flatpak" >&2
+        exit 1
+    fi
+done
+
+# APK Starter is distributed as a flatpakref rather than a Flathub app ID.
+if ! sudo flatpak install --system -y \
+        https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref; then
+    echo "ERROR: Failed to install/update system-wide APK Starter." >&2
+    exit 1
+fi
+
+echo "[Flatpak] System-wide applications reconciled successfully."
+
 # Commit the sudo authentication policy as the LAST privileged operation.
 # This also installs the protected verifier and new osm-lock executable.
 echo "[Security] Testing and activating Alternix sudo PAM authentication..."
