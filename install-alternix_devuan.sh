@@ -961,19 +961,27 @@ echo ""
 echo "[System] Clearing space in /var/cache/apt/archive..."
 sudo rm -rf /var/cache/apt/archives
 
-echo "[System] Adding flatpak Components.."
-sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+echo "[System] Adding system-wide Flatpak components..."
+# Keep the ISO and installed desktop consistent: applications and exports
+# must be available to every account, including alternix-live. Always name
+# the installation explicitly because a user-level Flathub remote may also
+# exist and otherwise make Flatpak prompt for a remote installation.
+sudo flatpak remote-add --system --if-not-exists \
+    flathub https://flathub.org/repo/flathub.flatpakrepo
 
-echo "[System] Installing Flatpaks..."
-flatpak install -y --user https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref
-flatpak install -y flathub com.github.joseexposito.touche
-flatpak install -y flathub org.kde.kweather
-flatpak install -y flathub org.kde.qrca
-flatpak install -y flathub com.freerdp.FreeRDP
-flatpak install -y flathub com.github.tchx84.Flatseal
-flatpak install -y flathub io.github.leolost2605.emergency-alerts
-# flatpak remote-add --if-not-exists opentubex https://flatpak.opentubex.org/opentubex.flatpakrepo
-# flatpak install -y opentubex org.opentubex.OpenTubeX
+echo "[System] Installing system-wide Flatpaks..."
+sudo flatpak install --system -y \
+    https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref
+sudo flatpak install --system -y flathub com.github.joseexposito.touche
+sudo flatpak install --system -y flathub org.kde.kweather
+sudo flatpak install --system -y flathub org.kde.qrca
+sudo flatpak install --system -y flathub com.freerdp.FreeRDP
+sudo flatpak install --system -y flathub com.github.tchx84.Flatseal
+sudo flatpak install --system -y flathub io.github.leolost2605.emergency-alerts
+# OpenTubeX remains intentionally disabled until its repository/app ID is
+# verified and the application is explicitly selected for inclusion.
+# sudo flatpak remote-add --system --if-not-exists opentubex https://flatpak.opentubex.org/opentubex.flatpakrepo
+# sudo flatpak install --system -y opentubex org.opentubex.OpenTubeX
 
 # Optional Flatpaks are deliberately excluded from the ISO prebuilt preview.
 # Only ask during an interactive installation, never in live-build's chroot.
@@ -1034,17 +1042,17 @@ echo ""
 
 # Flatpak Games:
 if alt_wants_optional_flatpaks "Games" "${ALTERNIX_INSTALL_GAMES:-}"; then
-    flatpak install -y flathub net.retrodeck.retrodeck
-    flatpak install -y flathub net.wz2100.wz2100
-    flatpak install -y flathub com.play0ad.zeroad
+    sudo flatpak install --system -y flathub net.retrodeck.retrodeck
+    sudo flatpak install --system -y flathub net.wz2100.wz2100
+    sudo flatpak install --system -y flathub com.play0ad.zeroad
 fi
 
 # Flatpak extras:
 if alt_wants_optional_flatpaks "Extras" "${ALTERNIX_INSTALL_EXTRAS:-}"; then
-    flatpak install -y flathub page.codeberg.lo_vely.Nucleus
-    flatpak install -y flathub space.gaiasky.GaiaSky
-    flatpak install -y flathub no.bragefuglseth.Keypunch
-    flatpak install -y flathub de.haeckerfelix.Shortwave
+    sudo flatpak install --system -y flathub page.codeberg.lo_vely.Nucleus
+    sudo flatpak install --system -y flathub space.gaiasky.GaiaSky
+    sudo flatpak install --system -y flathub no.bragefuglseth.Keypunch
+    sudo flatpak install --system -y flathub de.haeckerfelix.Shortwave
 fi
 
 echo "[System] Installing Bauh Application Manager.."
