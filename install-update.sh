@@ -2337,14 +2337,15 @@ ALT_SYSTEM_FLATPAKS=(
 )
 for alt_flatpak in "${ALT_SYSTEM_FLATPAKS[@]}"; do
     echo "[Flatpak] Installing/updating system application: $alt_flatpak"
-    if ! sudo flatpak install --system -y flathub "$alt_flatpak"; then
+    if ! sudo flatpak install --system --or-update -y flathub "$alt_flatpak"; then
         echo "ERROR: Failed to install/update system Flatpak: $alt_flatpak" >&2
         exit 1
     fi
 done
 
 # APK Starter is distributed as a flatpakref rather than a Flathub app ID.
-if ! sudo flatpak install --system -y \
+# --or-update makes this safe on systems where APK Starter is already installed.
+if ! sudo flatpak install --system --or-update -y \
         https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref; then
     echo "ERROR: Failed to install/update system-wide APK Starter." >&2
     exit 1
