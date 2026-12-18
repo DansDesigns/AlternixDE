@@ -22,6 +22,7 @@
 #include <QProcess>
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
 #include <QTime>
 #include <QLinearGradient>
@@ -55,6 +56,7 @@
 #include <QIcon>
 #include <QInputDialog>
 #include <QElapsedTimer>
+#include <signal.h>
 
 
 // Keep Xlib AFTER every Qt and C++ header. Xlib exports macros such as
@@ -203,6 +205,108 @@ static bool rotateMonitorRunning() {
     const qint64 n = pid.toLongLong(&ok);
     if (!ok || n <= 1) return false;
     return QFileInfo::exists(QString("/proc/%1").arg(n));
+}
+
+// The quick-settings opacity tile edits only the active-opacity assignment,
+// preserving the rest of picom.conf (including comments and line endings).
+static QString picomConfigPath() {
+    return QDir::homePath() + "/.config/picom/picom.conf";
+}
+
+static bool readPicomActiveOpacity(double *value, QString *error = nullptr) {
+    QFile file(picomConfigPath());
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) *error = "Cannot read " + picomConfigPath() + ": " + file.errorString();
+        return false;
+    }
+
+    const QStringList lines = QString::fromUtf8(file.readAll()).split('\n');
+    const QRegularExpression setting("^([ \t]*active-opacity[ \t]*=[ \t]*)([^;]*)(;.*)$");
+    bool found = false;
+    double parsed = 1.0;
+    for (const QString &line : lines) {
+        const auto match = setting.match(line);
+        if (!match.hasMatch()) continue;
+        if (found) {
+            if (error) *error = "Multiple active-opacity settings found in picom.conf";
+            return false;
+        }
+        bool ok = false;
+        parsed = match.captured(2).trimmed().toDouble(&ok);
+        if (!ok || parsed < 0.0 || parsed > 1.0) {
+            if (error) *error = "Invalid active-opacity value in picom.conf";
+            return false;
+        }
+        found = true;
+    }
+    if (!found) {
+        if (error) *error = "active-opacity setting was not found in picom.conf";
+        return false;
+    }
+    if (value) *value = parsed;
+    return true;
+}
+
+static bool writePicomActiveOpacity(const QString &newValue, QString *error = nullptr) {
+    const QString path = picomConfigPath();
+    QFile input(path);
+    if (!input.open(QIODevice::ReadOnly)) {
+        if (error) *error = "Cannot read " + path + ": " + input.errorString();
+        return false;
+    }
+
+    QStringList lines = QString::fromUtf8(input.readAll()).split('\n');
+    input.close();
+    const QRegularExpression setting("^([ \t]*active-opacity[ \t]*=[ \t]*)([^;]*)(;.*)$");
+    int matches = 0;
+    for (QString &line : lines) {
+        const auto match = setting.match(line);
+        if (!match.hasMatch()) continue;
+        ++matches;
+        line = match.captured(1) + newValue + match.captured(3);
+    }
+    if (matches != 1) {
+        if (error) *error = matches == 0
+            ? "active-opacity setting was not found in picom.conf"
+            : "Multiple active-opacity settings found in picom.conf";
+        return false;
+    }
+
+    QSaveFile output(path);
+    if (!output.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        if (error) *error = "Cannot write " + path + ": " + output.errorString();
+        return false;
+    }
+    const QByteArray updated = lines.join('\n').toUtf8();
+    if (output.write(updated) != updated.size()) {
+        if (error) *error = "Could not write the updated picom.conf: " + output.errorString();
+        output.cancelWriting();
+        return false;
+    }
+    if (!output.commit()) {
+        if (error) *error = "Could not replace picom.conf: " + output.errorString();
+        return false;
+    }
+    return true;
+}
+
+// picom documents SIGUSR1 as its configuration reinitialization signal.
+static bool reloadPicom(QString *error = nullptr) {
+    bool found = false;
+    bool signalled = false;
+    const QDir proc("/proc");
+    const QStringList entries = proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &entry : entries) {
+        bool ok = false;
+        const qlonglong pid = entry.toLongLong(&ok);
+        if (!ok || pid <= 1) continue;
+        if (readFile("/proc/" + entry + "/comm") != "picom") continue;
+        found = true;
+        if (::kill(static_cast<pid_t>(pid), SIGUSR1) == 0) signalled = true;
+    }
+    if (!found && error) *error = "Saved; picom is not running (will apply next launch)";
+    else if (found && !signalled && error) *error = "Saved, but picom could not be signalled to reload";
+    return signalled;
 }
 
 // ──────────────────────────────  Battery helpers
@@ -1315,6 +1419,34 @@ public:
                 ++toggleIndex;
             }
 
+            // Active-opacity quick toggle, placed immediately beside Circle2.
+            {
+                QVBoxLayout *inner = new QVBoxLayout();
+                inner->setAlignment(Qt::AlignCenter);
+                QLabel *icon = new QLabel(QString::fromUtf8("◒"), this);
+                icon->setAlignment(Qt::AlignCenter);
+                icon->setStyleSheet("color:white; font-size:34pt;");
+                QLabel *label = new QLabel("Active Opacity", this);
+                label->setStyleSheet("color:white; font-size:18pt;");
+                label->setAlignment(Qt::AlignCenter);
+                QLabel *info = new QLabel("Checking…", this);
+                info->setStyleSheet("color:#dddddd; font-size:14pt;");
+                info->setAlignment(Qt::AlignCenter);
+                info->setWordWrap(true);
+                inner->addWidget(icon);
+                inner->addWidget(label);
+                inner->addWidget(info);
+                QFrame *card = createCard(this, inner, true, [this]() {
+                    togglePicomOpacity();
+                });
+                deviceLabels.insert("picom-opacity", info);
+                deviceFrames.insert("picom-opacity", card);
+                systemCards.append(card);
+                const int r = toggleIndex / sysCols;
+                const int c = toggleIndex % sysCols;
+                grid->addWidget(card, r, c);
+                ++toggleIndex;
+            }
 
         }
 
@@ -1596,6 +1728,19 @@ public:
         }
     }
 
+    void refreshPicomOpacityState() {
+        double opacity = 1.0;
+        QString error;
+        if (!readPicomActiveOpacity(&opacity, &error)) {
+            setDeviceState("picom-opacity", false, false, error);
+            return;
+        }
+        const bool enabled = qAbs(opacity - 0.95) < 0.0001;
+        const QString detail = QString("Active opacity: %1")
+            .arg(QString::number(opacity, 'f', 2));
+        setDeviceState("picom-opacity", true, enabled, detail);
+    }
+
     void pollCommand(const QString &key, const QString &program,
                      const QStringList &args,
                      const std::function<void(const QString &, bool)> &done) {
@@ -1635,6 +1780,7 @@ public:
         const bool monitor = rotateMonitorRunning();
         setDeviceState("rotation", QFileInfo::exists(rotateScriptPath()), rotateOn,
             rotateOn ? (monitor ? "Sensor active" : "Monitor not running") : "Rotation locked");
+        refreshPicomOpacityState();
 
         // Two-phase Wi-Fi refresh: never replace a confirmed SSID/signal with
         // a temporary "Radio enabled" message while a second nmcli query runs.
@@ -1877,6 +2023,38 @@ public:
                         if (resumePanel && !closing) openPanel();
                     });
             });
+    }
+
+    void togglePicomOpacity() {
+        const QString key = "picom-opacity";
+        if (togglesInFlight.contains(key)) return;
+        lastErrorUntil.remove(key);
+        lastErrorMessage.remove(key);
+
+        double current = 1.0;
+        QString error;
+        if (!readPicomActiveOpacity(&current, &error)) {
+            reportToggleResult(key, error, false);
+            return;
+        }
+
+        // Exactly 0.95 is the enabled state; any other configured value is
+        // normalised to 0.95 on enable and to 1 on disable.
+        const bool targetEnabled = qAbs(current - 0.95) >= 0.0001;
+        togglesInFlight.insert(key);
+        if (QLabel *label = deviceLabels.value(key, nullptr))
+            label->setText("Changing…");
+
+        const QString targetValue = targetEnabled ? "0.95" : "1";
+        if (!writePicomActiveOpacity(targetValue, &error)) {
+            reportToggleResult(key, error, false);
+            return;
+        }
+
+        QString reloadMessage;
+        if (!reloadPicom(&reloadMessage) && !reloadMessage.isEmpty())
+            qWarning() << "osm-notify: picom opacity saved:" << reloadMessage;
+        reportToggleResult(key, reloadMessage, true);
     }
 
     void toggleDevice(const QString &key) {
