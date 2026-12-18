@@ -2039,13 +2039,13 @@ public:
         }
 
         // Exactly 0.95 is the enabled state; any other configured value is
-        // normalised to 0.95 on enable and to 1 on disable.
+        // normalised to 0.95 on enable and to 1.0 on disable.
         const bool targetEnabled = qAbs(current - 0.95) >= 0.0001;
         togglesInFlight.insert(key);
         if (QLabel *label = deviceLabels.value(key, nullptr))
             label->setText("Changing…");
 
-        const QString targetValue = targetEnabled ? "0.95" : "1";
+        const QString targetValue = targetEnabled ? "0.95" : "1.0";
         if (!writePicomActiveOpacity(targetValue, &error)) {
             reportToggleResult(key, error, false);
             return;
