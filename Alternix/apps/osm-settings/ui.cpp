@@ -439,6 +439,9 @@ public:
         // ── Shutdown/reboot sound ────────────────────────
         outerLay->addWidget(makeShutdownSoundCard());
 
+        // ── Window-close effect customisation ────────────
+        outerLay->addWidget(makeCustomisationCard());
+
         wrapLay->addWidget(outer);
         wrapLay->addStretch();
 
@@ -529,20 +532,52 @@ private:
         return best;
     }
 
+    // Every settings card uses the same full-width, touch-friendly heading.
+    // Bodies start hidden on every visit; the existing page scroll area and
+    // gesture handling remain unchanged.
+    QWidget *makeCollapsibleSectionBody(QFrame *card, QVBoxLayout *root,
+                                        const QString &title)
+    {
+        QPushButton *toggle = new QPushButton(QString("V  %1").arg(title), card);
+        toggle->setCursor(Qt::PointingHandCursor);
+        toggle->setFocusPolicy(Qt::NoFocus);
+        toggle->setMinimumHeight(68);
+        toggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        toggle->setStyleSheet(
+            "QPushButton { background:transparent; color:white; border:0px;"
+            " border-radius:0px; text-align:left; padding:12px 25px;"
+            " font-size:28px; font-weight:bold; }"
+            "QPushButton:hover { background:#4b4b4b; }"
+            "QPushButton:pressed { background:#383838; }");
+
+        QWidget *body = new QWidget(card);
+        body->setVisible(false);
+        root->addWidget(toggle);
+        root->addWidget(body);
+
+        connect(toggle, &QPushButton::clicked, this, [toggle, body, title]() {
+            const bool expanded = body->isHidden();
+            body->setVisible(expanded);
+            toggle->setText(QString("%1  %2").arg(expanded ? "^" : "V", title));
+        });
+        return body;
+    }
+
     // ── Launcher font card ──────────────────────────────
     QWidget *makeLauncherFontCard()
     {
         QFrame *card = new QFrame;
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
-        QVBoxLayout *v = new QVBoxLayout(card);
+        QVBoxLayout *root = new QVBoxLayout(card);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(0);
+        QWidget *body = makeCollapsibleSectionBody(card, root, "Launcher Font Size");
+        QVBoxLayout *v = new QVBoxLayout(body);
         v->setContentsMargins(25, 25, 25, 25);
         v->setSpacing(16);
 
         QHBoxLayout *hdr = new QHBoxLayout();
-        QLabel *lbl = new QLabel("Launcher Font Size");
-        lbl->setStyleSheet("font-size:30px; font-weight:bold;");
-        hdr->addWidget(lbl);
         hdr->addStretch();
 
         m_launcherFontPreview = new QLabel();
@@ -666,14 +701,13 @@ private:
         QFrame *card = new QFrame;
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
-        QVBoxLayout *lay = new QVBoxLayout(card);
+        QVBoxLayout *root = new QVBoxLayout(card);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(0);
+        QWidget *body = makeCollapsibleSectionBody(card, root, title);
+        QVBoxLayout *lay = new QVBoxLayout(body);
         lay->setContentsMargins(25, 25, 25, 25);
         lay->setSpacing(16);
-
-        QLabel *lbl = new QLabel(title, card);
-        lbl->setStyleSheet("font-size:30px; font-weight:bold;");
-        lbl->setAlignment(Qt::AlignCenter);
-        lay->addWidget(lbl);
 
         QHBoxLayout *row = new QHBoxLayout();
         row->setSpacing(16);
@@ -883,14 +917,13 @@ private:
         QFrame *card = new QFrame;
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
-        QVBoxLayout *lay = new QVBoxLayout(card);
+        QVBoxLayout *root = new QVBoxLayout(card);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(0);
+        QWidget *body = makeCollapsibleSectionBody(card, root, "Mouse Cursor");
+        QVBoxLayout *lay = new QVBoxLayout(body);
         lay->setContentsMargins(25, 25, 25, 25);
         lay->setSpacing(16);
-
-        QLabel *lbl = new QLabel("Mouse Cursor", card);
-        lbl->setStyleSheet("font-size:30px; font-weight:bold;");
-        lbl->setAlignment(Qt::AlignCenter);
-        lay->addWidget(lbl);
 
         QHBoxLayout *row = new QHBoxLayout();
         row->setSpacing(16);
@@ -1430,20 +1463,72 @@ private:
         }
     }
 
+    // ── Window-close animation customisation ────────────
+    // This writes the selected effect into the shared osm-settings config.
+    // The selected value is stored as UI/WindowCloseAnimation for desktop integration.
+    QWidget *makeCustomisationCard()
+    {
+        QFrame *card = new QFrame;
+        card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
+
+        QVBoxLayout *root = new QVBoxLayout(card);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(0);
+        QWidget *body = makeCollapsibleSectionBody(card, root, "Customisation");
+
+        QVBoxLayout *lay = new QVBoxLayout(body);
+        lay->setContentsMargins(25, 25, 25, 25);
+        lay->setSpacing(16);
+
+        QLabel *label = new QLabel("Window Closing Animation", body);
+        label->setStyleSheet("font-size:24px; font-weight:bold;");
+        lay->addWidget(label);
+
+        QComboBox *combo = new NoWheelComboBox(body);
+        combo->setStyleSheet(comboStyle());
+        combo->setFixedHeight(60);
+        combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        combo->setMinimumContentsLength(10);
+
+        combo->addItem("None", QStringLiteral("none"));
+        combo->addItem("Fire burn", QStringLiteral("fire"));
+        combo->addItem("Hex grid", QStringLiteral("hex-grid"));
+        combo->addItem("Bubbles popping", QStringLiteral("bubbles"));
+        combo->addItem("Swipe down", QStringLiteral("swipe-down"));
+        combo->addItem("Swipe up", QStringLiteral("swipe-up"));
+        combo->addItem("Black hole", QStringLiteral("black-hole"));
+
+        const QString saved = m_settings->value(
+            "UI/WindowCloseAnimation", QStringLiteral("none")).toString();
+        const int savedIndex = combo->findData(saved);
+        combo->setCurrentIndex(savedIndex >= 0 ? savedIndex : 0);
+
+        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this, combo](int) {
+            m_settings->setValue("UI/WindowCloseAnimation",
+                                 combo->currentData().toString());
+            m_settings->sync();
+        });
+
+        lay->addWidget(combo);
+        return card;
+    }
+
     // ── Wallpaper shortcut card ─────────────────────────
     QWidget *makeWallpaperCard()
     {
         QFrame *card = new QFrame;
         card->setStyleSheet("QFrame { background:#444444; border-radius:30px; }");
 
-        QHBoxLayout *lay = new QHBoxLayout(card);
+        QVBoxLayout *root = new QVBoxLayout(card);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(0);
+        QWidget *body = makeCollapsibleSectionBody(card, root, "Wallpaper");
+
+        QHBoxLayout *lay = new QHBoxLayout(body);
         lay->setContentsMargins(25, 25, 25, 25);
         lay->setSpacing(20);
-
-        QLabel *lbl = new QLabel("Wallpaper");
-        lbl->setStyleSheet("font-size:30px; font-weight:bold;");
-        lay->addWidget(lbl);
-
         lay->addStretch();
 
         QPushButton *btn = new QPushButton("Change");
