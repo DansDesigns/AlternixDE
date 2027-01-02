@@ -8,11 +8,61 @@ if (( EUID == 0 )); then
     exit 1
 fi
 
+# Keep update downloads and Git's temporary pack/index files on persistent
+# internal storage. Many tablet images mount /tmp as a small RAM-backed tmpfs.
+ALT_UPDATE_TMP_DIR=""
+ALT_UPDATE_REPO_DIR=""
+
+alt_cleanup_update_tmp() {
+    if [[ -n "${ALT_UPDATE_TMP_DIR:-}" && -d "$ALT_UPDATE_TMP_DIR" ]]; then
+        rm -rf -- "$ALT_UPDATE_TMP_DIR"
+    fi
+    ALT_UPDATE_TMP_DIR=""
+    ALT_UPDATE_REPO_DIR=""
+}
+
+alt_create_update_tmpdir() {
+    local base fs_type candidate
+
+    # Prefer the logged-in user's persistent cache, then the system's
+    # persistent temporary area. Never knowingly use tmpfs/ramfs.
+    for base in "$HOME/.cache" /var/tmp; do
+        [ -n "$base" ] || continue
+        if ! mkdir -p -- "$base" 2>/dev/null; then
+            continue
+        fi
+
+        fs_type="$(findmnt -n -o FSTYPE -T "$base" 2>/dev/null || true)"
+        case "$fs_type" in
+            tmpfs|ramfs)
+                echo "[Storage] Skipping RAM-backed temporary filesystem: $base ($fs_type)"
+                continue
+                ;;
+        esac
+
+        candidate="$(mktemp -d "$base/alternix-update.XXXXXX" 2>/dev/null)" || continue
+        ALT_UPDATE_TMP_DIR="$candidate"
+        ALT_UPDATE_REPO_DIR="$candidate/AlternixDE"
+        export TMPDIR="$candidate"
+        echo "[Storage] Update workspace: $candidate"
+        echo "[Storage] Available space and inodes on the download filesystem:"
+        df -h "$candidate" 2>/dev/null || true
+        df -i "$candidate" 2>/dev/null || true
+        return 0
+    done
+
+    echo "ERROR: Could not create an update workspace on persistent storage." >&2
+    echo "Check free space and write permissions in $HOME/.cache and /var/tmp." >&2
+    return 1
+}
+
 # Show an error before Alacritty closes, while retaining the existing
-# five-second close on a normal no-update run.
+# five-second close on a normal no-update run. Always clean up incomplete
+# downloads/build workspaces, including when the user interrupts the update.
 update_exit_status() {
     local result=$?
     trap - EXIT
+    alt_cleanup_update_tmp
     if (( result != 0 )); then
         echo ""
         echo "[ERROR] System Update stopped (exit status $result)."
@@ -20,6 +70,8 @@ update_exit_status() {
     fi
 }
 trap update_exit_status EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if ! command -v nala >/dev/null 2>&1; then
     echo "ERROR: Nala is not installed. System Update requires the nala package." >&2
@@ -167,15 +219,33 @@ while true; do
         echo "Downloading Update..."
         echo ""
 
-        TMP_DIR=$(mktemp -d) || exit 1
+        if ! alt_create_update_tmpdir; then
+            echo ""
+            echo "[------ERROR------]"
+            echo "Download failed: no writable persistent update workspace is available."
+            echo ""
+            echo "1) Retry"
+            echo "2) Exit"
+            read -r -p "Select option: " choice1
+            if [ "$choice1" = "1" ]; then
+                clear
+                continue
+            else
+                exit 1
+            fi
+        fi
 
-        if ! git clone "$REPO_URL" "$TMP_DIR"; then
+        REPO_DIR="$ALT_UPDATE_REPO_DIR"
+
+        # A shallow, single-branch checkout avoids downloading the repository's
+        # complete history, while retaining every file in the current revision.
+        if ! git clone --depth 1 --single-branch "$REPO_URL" "$REPO_DIR"; then
             echo ""
             echo "[------ERROR------]"
             echo "Download failed.."
             echo ""
             cd /
-            rm -rf "$TMP_DIR"
+            alt_cleanup_update_tmp
 
             echo "1) Retry"
             echo "2) Exit"
@@ -189,7 +259,7 @@ while true; do
             fi
         fi
 
-        cd "$TMP_DIR" || exit 1
+        cd "$REPO_DIR" || exit 1
 
         echo ""
         echo "Download Complete!"
@@ -204,7 +274,7 @@ while true; do
             echo "Installation failed.."
             echo ""
             cd /
-            rm -rf "$TMP_DIR"
+            alt_cleanup_update_tmp
 
             echo "1) Retry"
             echo "2) Exit"
@@ -234,7 +304,7 @@ while true; do
         echo "Parsing un-passable Conduits..."
         echo ""
         echo "Removing temp directory..."
-        rm -rf "$TMP_DIR"
+        alt_cleanup_update_tmp
         echo ""
         echo ""
         if ! alt_finish_update_choice; then
