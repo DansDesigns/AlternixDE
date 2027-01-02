@@ -3,6 +3,26 @@
 # Root of the Alternix repo
 ALT_ROOT="$(cd "$(dirname "$0")" && pwd)"
 
+# Keep installer scratch files beside this checkout, on the same persistent
+# filesystem as the downloaded update. Do not rely on /tmp, which may be a
+# small RAM-backed tmpfs on tablet installations.
+ALT_UPDATE_TMP_ROOT="$(mktemp -d "$ALT_ROOT/.alternix-update-tmp.XXXXXXXX")" || {
+    echo "ERROR: Cannot create persistent installer temporary directory beside the update checkout." >&2
+    exit 1
+}
+export TMPDIR="$ALT_UPDATE_TMP_ROOT"
+
+# Remove scratch data on normal exit and common interruption signals.
+alt_installer_cleanup() {
+    local result=$?
+    trap - EXIT INT TERM
+    rm -rf -- "$ALT_UPDATE_TMP_ROOT"
+    exit "$result"
+}
+trap alt_installer_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 echo ""
 echo "Current working directory:"
 pwd
@@ -429,7 +449,7 @@ if [ -z "$ALT_VLC_PLUGIN_ROOT" ] || [ "$ALT_VLC_PLUGIN_ROOT" = / ]; then
     echo "ERROR: Cannot determine the Qt5 style plugin directory." >&2
     exit 1
 fi
-ALT_VLC_BUILD_DIR="$(mktemp -d /tmp/alternix-vlc-native.XXXXXXXX)"
+ALT_VLC_BUILD_DIR="$(mktemp -d "$TMPDIR/alternix-vlc-native.XXXXXXXX")"
 if ! "$ALT_VLC_MOC" "$ALT_VLC_THEME_SRC/qt5-style/alternixvlcstyle.cpp" \
         -o "$ALT_VLC_BUILD_DIR/alternixvlcstyle.moc" || \
    ! g++ -std=c++17 -O2 -fPIC -shared \
@@ -1144,7 +1164,7 @@ ROUNDED_CORNERS_TMP="$(mktemp -d)" || {
     echo "ERROR: Could not create a temporary Rounded Corners download directory." >&2
     exit 1
 }
-if git clone --depth 1 https://github.com/DansDesigns/rounded_corners.git \
+if git clone --depth 1 --single-branch https://github.com/DansDesigns/rounded_corners.git \
         "$ROUNDED_CORNERS_TMP/rounded_corners" &&
    (cd "$ROUNDED_CORNERS_TMP/rounded_corners" && bash ./install_corners.sh); then
     echo "[✓] Rounded Corners updated."
