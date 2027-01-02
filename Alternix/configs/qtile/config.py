@@ -740,7 +740,12 @@ screens = [
         bottom=bar.Bar(
             [
                 widget.Spacer(length=15),
-                widget.TaskList(),
+                widget.TaskList(
+                    parse_text=no_text,
+                    text_minimized="",
+                    text_maximized="",
+                    text_floating=""
+                ),
                 #widget.Spacer(length=bar.STRETCH),
                 widget.Image(filename='~/.config/qtile/images/apps.png', margin=6,
                              mouse_callbacks={'Button1': lazy.spawn("osm-launcher")}),
